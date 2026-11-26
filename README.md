@@ -186,6 +186,7 @@ For the maintainers: an accepted lesson gets the next free `G` id, and an id is 
 | `skills/o11-flow-setup/` | The setup skill. Its `assets/` folder holds `AGENTS.md`, `CLAUDE.md` and `lessons-log.template.md`. |
 | `tests/` | The tests of the lessons script and of the commands the Markdown files show. Not installed. |
 | `.github/` | The issue template for a shared lesson and the CI workflow. Not installed. |
+| `tools/` | For the maintainers: the copy of the kit for each of its two GitHub origins, and the check that runs before a push. Not installed. |
 
 ## A light adversarial gate
 
