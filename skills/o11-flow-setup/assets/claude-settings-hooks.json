@@ -1,0 +1,35 @@
+{
+  "hooks": {
+    "PostToolUseFailure": [
+      {
+        "matcher": "mcp__servicestudio__.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"const p=require('path'),f=require('fs'),o=require('os'),u=require('url');const raw=(()=>{const b=[],z=Buffer.alloc(65536);let n;while((n=f.readSync(0,z,0,z.length,null))>0)b.push(Buffer.from(z.subarray(0,n)));return Buffer.concat(b)})();const t=[process.env.CLAUDE_PROJECT_DIR||process.cwd(),o.homedir()].map(d=>p.join(d,'.claude','skills','outsystems-mcp-pitfalls','scripts','lessons-hook.mjs')).find(x=>f.existsSync(x));if(t)import(u.pathToFileURL(t).href).then(m=>m.main('failure',raw),()=>0);else console.error('o11-flow-kit: lessons-hook.mjs not found; the lessons reminder is off.')\""
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"const p=require('path'),f=require('fs'),o=require('os'),u=require('url');const raw=(()=>{const b=[],z=Buffer.alloc(65536);let n;while((n=f.readSync(0,z,0,z.length,null))>0)b.push(Buffer.from(z.subarray(0,n)));return Buffer.concat(b)})();const t=[process.env.CLAUDE_PROJECT_DIR||process.cwd(),o.homedir()].map(d=>p.join(d,'.claude','skills','outsystems-mcp-pitfalls','scripts','lessons-hook.mjs')).find(x=>f.existsSync(x));if(t)import(u.pathToFileURL(t).href).then(m=>m.main('stop',raw),()=>0);else console.error('o11-flow-kit: lessons-hook.mjs not found; the lessons reminder is off.')\""
+          }
+        ]
+      }
+    ],
+    "PreCompact": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node -e \"const p=require('path'),f=require('fs'),o=require('os'),u=require('url');const raw=(()=>{const b=[],z=Buffer.alloc(65536);let n;while((n=f.readSync(0,z,0,z.length,null))>0)b.push(Buffer.from(z.subarray(0,n)));return Buffer.concat(b)})();const t=[process.env.CLAUDE_PROJECT_DIR||process.cwd(),o.homedir()].map(d=>p.join(d,'.claude','skills','outsystems-mcp-pitfalls','scripts','lessons-hook.mjs')).find(x=>f.existsSync(x));if(t)import(u.pathToFileURL(t).href).then(m=>m.main('precompact',raw),()=>0);else console.error('o11-flow-kit: lessons-hook.mjs not found; the lessons reminder is off.')\""
+          }
+        ]
+      }
+    ]
+  }
+}

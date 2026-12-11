@@ -1,0 +1,23 @@
+#!/bin/sh
+# Refuses a push whose README installs the kit from another GitHub origin than the one the push goes to.
+# Each origin gets its own copy of the kit: see tools/README.md. Enable this hook once per clone:
+#   git config core.hooksPath tools/hooks
+remote_url=$2
+case $remote_url in
+  *github.com:* | *github.com/*) ;;
+  *) exit 0 ;;
+esac
+remote_owner=$(printf '%s\n' "$remote_url" | sed -E 's#^.*github\.com[:/]([^/]+)/.*$#\1#' | tr '[:upper:]' '[:lower:]')
+zero=0000000000000000000000000000000000000000
+status=0
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ "$local_sha" = "$zero" ] && continue
+  readme_owner=$(git show "$local_sha:README.md" 2>/dev/null | sed -n -E 's#^npx skills add ([A-Za-z0-9-]+)/o11-flow-kit.*$#\1#p' | head -n 1)
+  [ -n "$readme_owner" ] || continue
+  if [ "$(printf '%s' "$readme_owner" | tr '[:upper:]' '[:lower:]')" != "$remote_owner" ]; then
+    echo "pre-push: ${local_ref} installs the kit from ${readme_owner}/o11-flow-kit, but this push goes to ${remote_owner}." >&2
+    echo "pre-push: push the copy made for ${remote_owner} instead (tools/README.md)." >&2
+    status=1
+  fi
+done
+exit $status

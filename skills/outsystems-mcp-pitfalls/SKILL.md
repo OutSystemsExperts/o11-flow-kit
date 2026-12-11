@@ -236,15 +236,25 @@ the applying. What held up:
 Lessons live in three places: this skill (curated, already absorbed); `references/generic-lessons.md` (`G-NNN`,
 lessons that hold in any OutSystems 11 project built through the Service Studio MCP and are not folded in here yet),
 which an update of the kit replaces, so never edit it; and the project log, `docs/outsystems/lessons-log.md`
-(`L-NNN`), which is yours and append-only: a wrong entry is corrected by a new one that names the id it supersedes.
+(`L-NNN`), which is yours and append-only: a line the log already holds is not changed. Two things are appended.
+A wrong entry is corrected by a new one whose first field line is `Supersedes` (the L ids it corrects). A change
+of state is a review record at the end of the log (`### R-NNN · date · L-id · kind · value`, and an optional
+`- **Note:**` line): `skill` (any Skill status `add` accepts), `scope` (`generic` or `project`) or `share`
+(`declined`, `later`, `prepared`, `submitted`). `mark` appends one record, with exactly one of `--skill`,
+`--scope` or `--share`.
 
 - **Before planning**, from the project root: `node <this skill's folder>/scripts/lessons.mjs pending --area "<a>,<b>"`
   for the areas you will touch (without `--area` it lists everything pending), then `show <id>` for each lesson.
+  A pending entry that a skill now states is marked with `lessons.mjs mark <L-id> --skill "covered (<skill>, section N)"`.
 - **After anything that cost a round**, write the entry as JSON to a file and run
-  `lessons.mjs add --file entries.json`: it checks the entry, gives it the next id and appends it. Set `scope`:
-  `generic` if the lesson would hold in any OutSystems 11 project built through the Service Studio MCP, `project` if
-  it only makes sense in this one (its business rules, data, people or environment). Fields, areas and statuses:
-  `assets/lessons-log.template.md` of `o11-flow-setup`.
+  `lessons.mjs add --file entries.json`: it checks the entry, gives it the next id and appends it. `supersedes` is
+  optional. Set `scope` by this criterion. **generic**: the lesson would hold in any OutSystems 11 project built
+  through the Service Studio MCP, or in any such project under a condition you can state without naming anything of
+  this project (a Service Studio or platform version, cloud or on-premises, a proxy, a quota). Write the condition
+  in the lesson. **project**: it only makes sense here: this project's business rules, data, people, the names of
+  its applications and modules, or a quirk of its own infrastructure that cannot be described without naming it.
+  **The test**: could another team recognise when this bites, with nothing of this project named? Then it is
+  generic. Fields, areas and statuses: `assets/lessons-log.template.md` of `o11-flow-setup`.
 - **Sharing** a generic lesson that no skill covers (`add` prints a hint for it), in this order:
   1. Ask the user whether to share it, for that one lesson, in this conversation, right after `add` wrote it. Say that
      a shared lesson becomes a public issue in the kit's repository, posted under their GitHub account and readable
@@ -254,14 +264,20 @@ which an update of the kit replaces, so never edit it; and the project log, `doc
      tokens. The script refuses URLs, host names (three or more parts, or followed by a path), e-mail and IPv4
      addresses, @-mentions, absolute and home paths, GUIDs, common token formats and long hexadecimal strings, but
      it cannot see names, two-part domain names, relative paths, IPv6 addresses or short secrets such as passwords.
-     If the entry already reads that way, run `share <L-id>`; otherwise write the generalised area, title, symptom,
-     cause and resolution to a file and run `share --file lesson.json`. Show the user the exact text.
+     If the entry already reads that way, run `share <L-id>`. To share a generalised version, write that version
+     (area, title, symptom, cause and resolution, with `"scope": "generic"`) to a file and run
+     `share <L-id> --file lesson.json`: the entry's id and the file. Show the user the exact text. When an id was
+     given and the text was printed, `share` records `prepared`.
   3. `share` sends nothing: the user reads the text first, because the link it prints carries the text to GitHub,
      then opens the link and submits the issue. Do not open the link or submit the issue yourself (no
      `gh issue create`, no browser): the user submits it. If the link shows a 404 page, the user opens a new issue
      with the Lesson template and pastes the text.
-  4. If the user says no, do not ask again for that lesson.
-- Without Node.js, read the two files by hand and append new entries to the project log in the same format.
+  4. Record the answer with `lessons.mjs mark <L-id> --share submitted` when the user says the issue was submitted,
+     `lessons.mjs mark <L-id> --share declined` when they say no, or `lessons.mjs mark <L-id> --share later` when
+     not now. Do not ask again for a lesson recorded as declined.
+- The reminder hook (Claude Code only) is installed in the project's `.claude/settings.json`: it reminds the agent when a Service Studio MCP call fails, and once before a stop if failures happened since the log changed; it never writes the log, and `O11_LESSONS_HOOK=off` turns it off.
+- If two people append to the same log and the appends conflict in git, keep both blocks in order, then run `lessons.mjs check`.
+- Without Node.js, read the two files by hand and append new entries and review records to the project log in the same format.
 
 ## When something fails and it is not listed here
 
