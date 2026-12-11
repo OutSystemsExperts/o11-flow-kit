@@ -1,6 +1,7 @@
-// The files the kit ships as data must work with the CLI as they are: the lessons log template that
-// o11-flow-setup copies into a project, and the generic lessons that come with the pitfalls skill.
-// The other test files use fixtures; these tests read the shipped files themselves.
+// The files the kit ships as data must work as they are: the lessons log template that
+// o11-flow-setup copies into a project, the generic lessons that come with the pitfalls skill,
+// and the hook entries the setup skill installs. The other test files use fixtures; these tests
+// read the shipped files themselves.
 import { test, describe, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -15,6 +16,14 @@ const PITFALLS = path.join(ROOT, 'skills', 'outsystems-mcp-pitfalls');
 const SCRIPT = path.join(PITFALLS, 'scripts', 'lessons.mjs');
 const GENERIC = path.join(PITFALLS, 'references', 'generic-lessons.md');
 const TEMPLATE = path.join(ROOT, 'skills', 'o11-flow-setup', 'assets', 'lessons-log.template.md');
+const HOOKS = path.join(ROOT, 'skills', 'o11-flow-setup', 'assets', 'claude-settings-hooks.json');
+const HOOK_SCRIPTS = path.join(PITFALLS, 'scripts');
+const HOOK_EVENTS = [
+  ['PostToolUseFailure', 'failure'],
+  ['Stop', 'stop'],
+  ['PreCompact', 'precompact'],
+];
+const NOT_FOUND = 'o11-flow-kit: lessons-hook.mjs not found; the lessons reminder is off.\n';
 
 // A checkout on Windows may turn the files into CRLF files: the tests read them as LF.
 const text = (file) => fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
@@ -197,5 +206,191 @@ describe('the shipped generic lessons', () => {
         assert.ok(known.has(id), `${path.relative(ROOT, file)} cites ${id}, which is not in generic-lessons.md`);
       }
     }
+  });
+});
+
+/** Copies the pitfalls scripts to where a project or a home folder keeps the installed skill. */
+function installScripts(root) {
+  fs.cpSync(HOOK_SCRIPTS, path.join(root, '.claude', 'skills', 'outsystems-mcp-pitfalls', 'scripts'), { recursive: true });
+}
+
+function tempDir(prefix) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+/** Project, empty or script-bearing home, and a private state folder. `where` is `project`, `home` or `neither`. */
+function hookPlaces(where) {
+  const projectDir = tempDir('shipped-proj-');
+  const homeDir = tempDir('shipped-home-');
+  const stateDir = tempDir('shipped-hook-state-');
+  if (where === 'project') installScripts(projectDir);
+  if (where === 'home') installScripts(homeDir);
+  return {
+    projectDir,
+    env: {
+      ...process.env,
+      CLAUDE_PROJECT_DIR: projectDir,
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      O11_LESSONS_HOOK_STATE_DIR: stateDir,
+    },
+  };
+}
+
+function hookEvent(mode, projectDir) {
+  const event = { session_id: 'sess', cwd: projectDir };
+  if (mode === 'failure') {
+    event.tool_name = 'mcp__servicestudio__widget';
+    event.error = 'the call failed';
+  }
+  return event;
+}
+
+function loadHookCommands() {
+  const json = JSON.parse(text(HOOKS));
+  const commands = {};
+  for (const [event, mode] of HOOK_EVENTS) commands[mode] = json.hooks[event][0].hooks[0].command;
+  return commands;
+}
+
+function runInShell(command, projectDir, env, mode) {
+  const r = spawnSync(command, {
+    shell: true,
+    cwd: projectDir,
+    input: JSON.stringify(hookEvent(mode, projectDir)),
+    env,
+    encoding: 'utf8',
+  });
+  assert.equal(r.error, undefined, 'the process must start');
+  return r;
+}
+
+let powerShellFiles = 0;
+
+function runInPowerShell(command, projectDir, env, mode) {
+  powerShellFiles += 1;
+  const file = path.join(projectDir, `hook-event-${powerShellFiles}.ps1`);
+  const json = JSON.stringify(hookEvent(mode, projectDir)).replaceAll("'", "''");
+  fs.writeFileSync(file, `'${json}' | ${command}\n`);
+  const r = spawnSync('powershell.exe', [
+    '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file,
+  ], { cwd: projectDir, env, encoding: 'utf8' });
+  assert.equal(r.error, undefined, 'the process must start');
+  return r;
+}
+
+function assertReminder(r) {
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  const out = JSON.parse(r.stdout);
+  assert.deepEqual(Object.keys(out), ['hookSpecificOutput']);
+  assert.equal(out.hookSpecificOutput.hookEventName, 'PostToolUseFailure');
+  assert.match(out.hookSpecificOutput.additionalContext, /A Service Studio MCP call failed\./);
+  assert.match(out.hookSpecificOutput.additionalContext, /lessons\.mjs/);
+}
+
+function assertBlock(r) {
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '');
+  const out = JSON.parse(r.stdout);
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /A Service Studio MCP call failed \(1\)/);
+}
+
+function assertNothing(r) {
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  assert.equal(r.stderr, '');
+}
+
+/** failure, then stop, then precompact, then failure: reminder, block, nothing, reminder. */
+function assertFound(run, commands, projectDir, env) {
+  const steps = ['failure', 'stop', 'precompact', 'failure'];
+  const results = steps.map((mode) => run(commands[mode], projectDir, env, mode));
+  assertReminder(results[0]);
+  assertBlock(results[1]);
+  assertNothing(results[2]);
+  assertReminder(results[3]);
+}
+
+function assertNotFound(run, commands, projectDir, env) {
+  for (const [mode, command] of Object.entries(commands)) {
+    const r = run(command, projectDir, env, mode);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, '');
+    assert.equal(r.stderr.replace(/\r\n/g, '\n'), NOT_FOUND);
+  }
+}
+
+describe('the hook entries the setup skill installs', () => {
+  test('the asset is valid JSON with the three entries', () => {
+    const raw = text(HOOKS);
+    const json = JSON.parse(raw);
+    assert.equal(raw, `${JSON.stringify(json, null, 2)}\n`);
+    assert.deepEqual(Object.keys(json), ['hooks']);
+    assert.deepEqual(Object.keys(json.hooks), ['PostToolUseFailure', 'Stop', 'PreCompact']);
+
+    const failure = json.hooks.PostToolUseFailure;
+    assert.equal(failure.length, 1);
+    assert.deepEqual(Object.keys(failure[0]).sort(), ['hooks', 'matcher']);
+    assert.equal(failure[0].matcher, 'mcp__servicestudio__.*');
+    assert.equal(failure[0].hooks.length, 1);
+
+    for (const event of ['Stop', 'PreCompact']) {
+      const group = json.hooks[event];
+      assert.equal(group.length, 1);
+      assert.deepEqual(Object.keys(group[0]), ['hooks']);
+      assert.equal(group[0].hooks.length, 1);
+    }
+
+    const same = [];
+    for (const [event, mode] of HOOK_EVENTS) {
+      const hook = json.hooks[event][0].hooks[0];
+      assert.deepEqual(Object.keys(hook).sort(), ['command', 'type']);
+      assert.equal(hook.type, 'command');
+      const command = hook.command;
+      assert.equal(command.startsWith('node -e "'), true, command);
+      assert.equal(command.endsWith('"'), true, command);
+      assert.equal(command.slice('node -e "'.length, -1).includes('"'), false, command);
+      assert.equal(/[$\\`%!]/.test(command), false, command);
+      assert.equal(command.includes('lessons-hook.mjs'), true, command);
+      assert.equal(command.split(`'${mode}'`).length, 2, command);
+      same.push(command.replace(`'${mode}'`, "'MODE'"));
+    }
+    assert.equal(same[0], same[1]);
+    assert.equal(same[1], same[2]);
+  });
+
+  test("through the system's shell, the commands find the script in the project", () => {
+    const { projectDir, env } = hookPlaces('project');
+    assertFound(runInShell, loadHookCommands(), projectDir, env);
+  });
+
+  test("through the system's shell, the commands find the script in the home folder when the project has none", () => {
+    const { projectDir, env } = hookPlaces('home');
+    assertFound(runInShell, loadHookCommands(), projectDir, env);
+  });
+
+  test("through the system's shell, the commands exit 0 with one line on stderr when neither has it", () => {
+    const { projectDir, env } = hookPlaces('neither');
+    assertNotFound(runInShell, loadHookCommands(), projectDir, env);
+  });
+
+  // shell: true is cmd.exe on Windows. These three cases are the PowerShell host, and they are skipped elsewhere.
+  test('through PowerShell, the commands find the script in the project', { skip: process.platform !== 'win32' }, () => {
+    const { projectDir, env } = hookPlaces('project');
+    assertFound(runInPowerShell, loadHookCommands(), projectDir, env);
+  });
+
+  test('through PowerShell, the commands find the script in the home folder when the project has none', { skip: process.platform !== 'win32' }, () => {
+    const { projectDir, env } = hookPlaces('home');
+    assertFound(runInPowerShell, loadHookCommands(), projectDir, env);
+  });
+
+  test('through PowerShell, the commands exit 0 with one line on stderr when neither has it', { skip: process.platform !== 'win32' }, () => {
+    const { projectDir, env } = hookPlaces('neither');
+    assertNotFound(runInPowerShell, loadHookCommands(), projectDir, env);
   });
 });
