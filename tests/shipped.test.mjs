@@ -133,9 +133,32 @@ describe('the shipped lessons log template', () => {
       assert.ok(format.includes(`- **${field}:**`), `the format part explains the field ${field}`);
       assert.ok(example.includes(`- **${field}:**`), `the example shows the field ${field}`);
     }
-    for (const status of ['covered (section)', 'partial', 'missing from the official skill', 'new in the skill', 'not in any skill yet']) {
+    // Help names each status in its "Skill statuses" sentence. It does not list them as "  - <status>:" bullets.
+    const statuses = [
+      'covered (section)', 'partial', 'missing from the official skill (section)',
+      'new in the skill (section)', 'not in any skill yet',
+    ];
+    for (const status of statuses) {
       assert.ok(template.includes(`  - ${status}:`), `the template explains the status "${status}"`);
       assert.ok(help.includes(status), `help names the status "${status}"`);
+    }
+  });
+
+  test('the scope criterion is the same in the template, section 11 and the help', () => {
+    const sentences = [
+      'generic: the lesson would hold in any OutSystems 11 project built through the Service Studio MCP, or in any such project under a condition you can state without naming anything of this project (a Service Studio or platform version, cloud or on-premises, a proxy, a quota). Write the condition in the lesson.',
+      "project: it only makes sense here: this project's business rules, data, people, the names of its applications and modules, or a quirk of its own infrastructure that cannot be described without naming it.",
+      'The test: could another team recognise when this bites, with nothing of this project named? Then it is generic.',
+    ];
+    const plain = (value) => value.replace(/[*_`]/g, '').replace(/\s+/g, ' ');
+    const template = plain(text(TEMPLATE));
+    const skill = text(path.join(PITFALLS, 'SKILL.md'));
+    const section11 = plain((skill.split(/^## 11\. /m)[1] ?? '').split(/^## /m)[0]);
+    const helpText = plain(run(ROOT, ['help']).stdout);
+    for (const sentence of sentences) {
+      assert.ok(template.includes(sentence), `template: ${sentence}`);
+      assert.ok(section11.includes(sentence), `section 11: ${sentence}`);
+      assert.ok(helpText.includes(sentence), `help: ${sentence}`);
     }
   });
 });
