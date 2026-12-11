@@ -314,6 +314,16 @@ function runInShell(command, projectDir, env, mode) {
 
 let powerShellFiles = 0;
 
+/** PowerShell's own stdout is UTF-16 LE when the host is a pipe. The hook's bytes are UTF-8. */
+function decodeHostText(buffer) {
+  if (!buffer || buffer.length === 0) return '';
+  let text;
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) text = buffer.toString('utf16le', 2);
+  else if (buffer.length >= 4 && buffer.length % 2 === 0 && buffer[1] === 0 && buffer[3] === 0) text = buffer.toString('utf16le');
+  else text = buffer.toString('utf8');
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function runInPowerShell(command, projectDir, env, mode) {
   powerShellFiles += 1;
   const file = path.join(projectDir, `hook-event-${powerShellFiles}.ps1`);
@@ -321,9 +331,9 @@ function runInPowerShell(command, projectDir, env, mode) {
   fs.writeFileSync(file, `'${json}' | ${command}\n`);
   const r = spawnSync('powershell.exe', [
     '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', file,
-  ], { cwd: projectDir, env, encoding: 'utf8' });
+  ], { cwd: projectDir, env });
   assert.equal(r.error, undefined, 'the process must start');
-  return r;
+  return { status: r.status, stdout: decodeHostText(r.stdout), stderr: decodeHostText(r.stderr) };
 }
 
 function assertReminder(r) {

@@ -248,6 +248,9 @@ describe('lessons-hook', () => {
 
   test('a change of the log resets the count: shorter text, old mtime', () => {
     const p = project();
+    // utimes keeps a whole second and drops a fraction. Pin first, so the restored time can be the one on record.
+    const wholeSecond = Math.floor(Date.now() / 1000) - 60;
+    fs.utimesSync(p.logPath, wholeSecond, wholeSecond);
     expectReminder(hook(p, { mode: 'failure', event: failureEvent(p) }));
     expectSilent(hook(p, { mode: 'failure', event: failureEvent(p) }));
     const baseline = readState(p).baseline;
@@ -321,6 +324,22 @@ describe('lessons-hook', () => {
     expectSilent(r);
     assert.equal(fs.existsSync(statePath(p)), false);
     assert.deepEqual(fs.readdirSync(p.state), []);
+  });
+
+  test('an event with a UTF-8 byte order mark, as PowerShell pipes it, still reminds', () => {
+    const p = project();
+    const json = JSON.stringify(failureEvent(p));
+    const input = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(json)]);
+    expectReminder(hook(p, { mode: 'failure', input }));
+    assert.equal(readState(p).failures, 1);
+  });
+
+  test('an event in UTF-16 LE with a byte order mark, as Windows PowerShell writes, still reminds', () => {
+    const p = project();
+    const json = JSON.stringify(failureEvent(p));
+    const input = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(json, 'utf16le')]);
+    expectReminder(hook(p, { mode: 'failure', input }));
+    assert.equal(readState(p).failures, 1);
   });
 
   test('broken input is ignored', () => {

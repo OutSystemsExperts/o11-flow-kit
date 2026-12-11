@@ -165,8 +165,18 @@ function emit(value) {
   fs.writeSync(1, `${JSON.stringify(value)}\n`);
 }
 
+/**
+ * Text of the event. Windows PowerShell, on a UTF-8 code page, writes a byte order mark in front of
+ * a pipe, and it may write the event as UTF-16 LE. Either one is still the event.
+ */
+function decodeStdin(buffer) {
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) return buffer.toString('utf16le', 2);
+  const text = buffer.toString('utf8');
+  return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
+}
+
 function readEvent() {
-  const raw = fs.readFileSync(0, 'utf8');
+  const raw = decodeStdin(fs.readFileSync(0));
   if (raw.trim() === '') return null;
   const event = JSON.parse(raw);
   if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
