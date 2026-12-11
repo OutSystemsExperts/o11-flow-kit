@@ -26,6 +26,12 @@
 //       or home path, a GUID, a token or a long hexadecimal string: write a generalised version
 //       and pass it with --file. The script cannot see names, two-part domain names, relative
 //       paths or IPv6 addresses: read the text before you submit it.
+//   mark <L-id> --skill <status> [--note <text>] [--date <YYYY-MM-DD>] [--dry-run]
+//   mark <L-id> --scope <generic|project> [--note <text>] [--date <YYYY-MM-DD>] [--dry-run]
+//   mark <L-id> --share <declined|later|prepared|submitted> [--note <text>] [--date <YYYY-MM-DD>] [--dry-run]
+//       Append one review record for that entry and print its R id. Exactly one of --skill,
+//       --scope and --share. A record is a heading "### R-NNN · date · L-id · kind · value"
+//       with an optional "- **Note:**" line. --dry-run prints the record and writes nothing.
 //   help
 //       Print this text.
 //
@@ -51,6 +57,9 @@
 //   cost        default "not recorded"
 //   evidence    default "none recorded"
 //   slide       yes or no, default no
+//   supersedes  optional: one L id, ids separated by commas, or a JSON list of L ids.
+//               Written as the first field line. Each id must already be in the log and
+//               must not be superseded, and an entry cannot supersede one from the same batch.
 //
 // Areas: session, edit-loop, merge-publish, dependencies, ui, charts, theme, model, logic,
 // tests, environment, quota, collaboration, security, planning, review.
@@ -93,7 +102,7 @@ const STATUS_LIST = 'covered (section), partial, missing from the official skill
 const PLACEHOLDER_DATE = 'YYYY-MM-DD';
 const EXAMPLE_FIELDS = ['symptom', 'cause', 'resolution', 'skill'];
 const PLACEHOLDER_NOTE = /^Delete this example when you add your first entry\.?\s*$/i;
-const FIELD_NAMES = ['date', 'phase', 'area', 'title', 'symptom', 'cause', 'resolution', 'skill', 'scope', 'cost', 'evidence', 'slide'];
+const FIELD_NAMES = ['date', 'phase', 'area', 'title', 'symptom', 'cause', 'resolution', 'skill', 'scope', 'cost', 'evidence', 'slide', 'supersedes'];
 const SHARED_FIELDS = ['area', 'title', 'symptom', 'cause', 'resolution'];
 // A line of one of these under a record heading means the record was written inside an entry.
 const ENTRY_LINE_FIELDS = new Set([...FIELD_NAMES, 'supersedes']);
@@ -141,6 +150,7 @@ const COMMANDS = {
   pending: { options: { area: true, full: false, json: false, 'project-only': false, 'generic-only': false }, run: cmdPending },
   show: { options: {}, run: cmdShow },
   add: { options: { file: true, 'dry-run': false }, run: cmdAdd },
+  mark: { options: { skill: true, scope: true, share: true, note: true, date: true, 'dry-run': false }, run: cmdMark },
   check: { options: { strict: false }, run: cmdCheck },
   share: { options: { file: true, repo: true, json: false }, run: cmdShare },
   help: { options: {}, run: () => { out(usage()); return 0; } },
@@ -556,12 +566,46 @@ function normalizeLesson(raw, label, full) {
     ? (given.slide ? 'yes' : 'no')
     : String(given.slide ?? '').trim().toLowerCase() || 'no';
   if (lesson.slide !== 'yes' && lesson.slide !== 'no') fail('slide must be yes or no.');
+  lesson.supersedes = supersedeIds(given.supersedes, fail);
   return { errors, lesson };
 }
 
+/** Canonical L ids from a string, a comma-separated string or a JSON list. Duplicates are dropped. */
+function supersedeIds(value, fail) {
+  if (value === undefined || value === null || value === '') return [];
+  const tokens = Array.isArray(value) ? value : (typeof value === 'string' ? flatten(value).split(',') : null);
+  if (!tokens) {
+    fail('supersedes must be an L id, several separated by commas, or a list of ids.');
+    return [];
+  }
+  const ids = [];
+  const seen = new Set();
+  for (const token of tokens) {
+    if (typeof token !== 'string') {
+      fail('supersedes must be an L id, several separated by commas, or a list of ids.');
+      continue;
+    }
+    const text = flatten(token);
+    if (!text) continue;
+    const id = parseId(text);
+    if (!id || id.kind !== 'L') {
+      fail(`supersedes "${text}" is not an L id.`);
+      continue;
+    }
+    const canon = canonicalId(id.num);
+    if (seen.has(canon)) continue;
+    seen.add(canon);
+    ids.push(canon);
+  }
+  return ids;
+}
+
 function formatBlock(id, l) {
-  return [
+  const lines = [
     `### ${[id, l.date, ...(l.phase ? [l.phase] : []), l.area, l.title].join(SEP)}`,
+  ];
+  if (l.supersedes?.length) lines.push(`- **Supersedes:** ${l.supersedes.join(', ')}`);
+  lines.push(
     `- **Symptom:** ${l.symptom}`,
     `- **Cause:** ${l.cause}`,
     `- **Resolution:** ${l.resolution}`,
@@ -570,7 +614,8 @@ function formatBlock(id, l) {
     `- **Scope:** ${l.scope}`,
     `- **Evidence:** ${l.evidence}`,
     `- **Slide:** ${l.slide}`,
-  ];
+  );
+  return lines;
 }
 
 const FIELD_LINE = /^- \*\*[^*:]+:\*\*/;
@@ -599,18 +644,25 @@ function lineEndingOf(body, lastText) {
 }
 
 /**
- * What to do to the log text to add the lessons. Nothing that is already there is changed, except for the cutting
- * of the example of the old template (`removedExample`, which asks for the whole file to be rewritten):
- * `addition` goes after the text as it is, with the blank line and the line ending that are missing.
+ * What to do to the log text to append the blocks `makeBlocks` builds from the log as parsed.
+ * Nothing that is already there is changed, except for the cutting of the example of the old template
+ * (`removedExample`, which asks for the whole file to be rewritten): `addition` goes after the text as it
+ * is, with the blank line and the line ending that are missing. When `makeBlocks` returns no block the
+ * plan is `empty` and the log's bytes stay as they were: the example is not cut and no line ending is added.
  */
-function planAppend(logText, lessons) {
+function planAppend(logText, makeBlocks) {
   const bom = logText.startsWith('\uFEFF') ? '\uFEFF' : '';
   let body = logText.slice(bom.length);
   const parsed = parseEntries(body);
   if (parsed.openFence !== null) {
     throw new CliError(`The log has a code fence that opens at line ${parsed.openFence} and is never closed, so the entries after it are `
       + 'not read by this script, and a new entry would be hidden as well. Close the fence with a line of three backticks, '
-      + 'and run add again. Nothing was written.');
+      + 'and run the command again. Nothing was written.');
+  }
+
+  const { ids = [], blocks = [] } = makeBlocks(parsed);
+  if (blocks.length === 0) {
+    return { ids, blocks, addition: '', text: logText, removedExample: false, empty: true };
   }
 
   // Cut from the end, so the offsets of the cuts that come first stay valid.
@@ -633,11 +685,8 @@ function planAppend(logText, lessons) {
     else lead = rest.endsWith('\n') ? '' : eol;
   }
 
-  const first = Math.max(0, ...parsed.entries.filter((e) => e.kind === 'L').map((e) => e.num)) + 1;
-  const ids = lessons.map((_, i) => `L-${pad(first + i)}`);
-  const blocks = lessons.map((lesson, i) => formatBlock(ids[i], lesson));
   const addition = lead + blocks.map((block, i) => (i ? eol : '') + block.join(eol) + eol).join('');
-  return { ids, blocks, addition, text: bom + body + addition, removedExample: cuts.length > 0 };
+  return { ids, blocks, addition, text: bom + body + addition, removedExample: cuts.length > 0, empty: false };
 }
 
 /** Puts the plan on disk. The log is appended to, or, to cut the example, replaced whole by a file written beside it. */
@@ -655,7 +704,7 @@ function commitPlan(file, original, plan) {
   }
   if (!Buffer.from(original.toString('utf8'), 'utf8').equals(original)) {
     throw new CliError(`The log is not valid UTF-8, so rewriting it to drop the example of the template would damage it. Save ${file} as UTF-8, `
-      + 'or delete the example by hand, and run add again. Nothing was written.');
+      + 'or delete the example by hand, and run the command again. Nothing was written.');
   }
   const temporary = `${file}.${process.pid}.tmp`;
   try {
@@ -668,6 +717,16 @@ function commitPlan(file, original, plan) {
     fs.rmSync(temporary, { force: true });
     throw new CliError(`Could not write ${file} (${e.code ?? e.message}). The log was left as it was; nothing was added.`);
   }
+}
+
+/** Holds the lock, reads the log again, and writes the plan unless there is nothing to append. */
+function appendUnderLock(logFile, makeBlocks) {
+  return withLock(logFile, () => {
+    const original = fs.readFileSync(logFile);
+    const plan = planAppend(original.toString('utf8'), makeBlocks);
+    if (!plan.empty) commitPlan(logFile, original, plan);
+    return plan;
+  });
 }
 
 // ---------------------------------------------------------------- lock
@@ -902,11 +961,68 @@ function cmdShow({ opts, args }) {
   return code;
 }
 
-/** The command that prepares a lesson to share, as it can be typed from the folder where the script runs now. */
-function shareCommand(id, opts) {
+/** `node <script> <words>`, with `--log` when the run was given one. Paths with a space are quoted. */
+function scriptCommand(words, opts) {
   const quote = (text) => (/\s/.test(text) ? `"${text}"` : text);
   const script = path.relative(process.cwd(), fileURLToPath(import.meta.url));
-  return `node ${quote(script)} share ${id}${opts.log ? ` --log ${quote(opts.log)}` : ''}`;
+  return `node ${quote(script)} ${words}${opts.log ? ` --log ${quote(opts.log)}` : ''}`;
+}
+
+/** The command that prepares a lesson to share, as it can be typed from the folder where the script runs now. */
+function shareCommand(id, opts) {
+  return scriptCommand(`share ${id}`, opts);
+}
+
+/** The blocks `add` appends: the next L ids, after checking Supersedes against the log just read. */
+function lessonBlocks(lessons) {
+  return (parsed) => {
+    const entries = parsed.entries.filter((e) => e.kind === 'L');
+    const states = entryStates(parsed);
+    const first = Math.max(0, ...entries.map((e) => e.num)) + 1;
+    const created = new Set(lessons.map((_, i) => first + i));
+    const claimed = new Set();
+    const problems = [];
+    lessons.forEach((lesson, index) => {
+      for (const id of lesson.supersedes ?? []) {
+        const num = parseId(id).num;
+        if (created.has(num)) {
+          problems.push(`entry ${index + 1}: supersedes ${id}, which this batch creates.`);
+          continue;
+        }
+        if (!entries.some((e) => e.num === num)) {
+          problems.push(`entry ${index + 1}: supersedes ${id}, which is missing from the log.`);
+          continue;
+        }
+        const newer = states.get(num)?.supersededBy;
+        if (newer) {
+          problems.push(`entry ${index + 1}: ${id} is superseded by ${newer}.`);
+          continue;
+        }
+        if (claimed.has(id)) {
+          problems.push(`entry ${index + 1}: ${id} is superseded twice in this batch.`);
+          continue;
+        }
+        claimed.add(id);
+      }
+    });
+    if (problems.length) throw new CliError(`${problems.join('\n')}\nNothing was written.`);
+    const ids = lessons.map((_, i) => canonicalId(first + i));
+    return { ids, blocks: lessons.map((lesson, i) => formatBlock(ids[i], lesson)) };
+  };
+}
+
+/** One review record. Refuses a target that is missing or already superseded, and takes the next R id. */
+function recordBlocks({ target, kind, value, note, date }) {
+  return (parsed) => {
+    const id = canonicalId(target);
+    if (!parsed.entries.some((e) => e.kind === 'L' && e.num === target)) throw new CliError(`No lesson with the id "${id}".`);
+    const newer = entryStates(parsed).get(target)?.supersededBy;
+    if (newer) throw new CliError(`${id} is superseded by ${newer}.`);
+    const next = `R-${pad(Math.max(0, ...parsed.records.map((r) => r.num)) + 1)}`;
+    const lines = [`### ${[next, date, id, kind, value].join(SEP)}`];
+    if (note) lines.push(`- **Note:** ${note}`);
+    return { ids: [next], blocks: [lines] };
+  };
 }
 
 async function cmdAdd({ opts, args }) {
@@ -925,9 +1041,10 @@ async function cmdAdd({ opts, args }) {
     throw new CliError(`${problems.join('\n')}\nNothing was written. Fix the entries and run add again.`);
   }
   const lessons = checked.map((c) => c.lesson);
+  const makeBlocks = lessonBlocks(lessons);
 
   if (opts['dry-run']) {
-    const plan = planAppend(log.text, lessons);
+    const plan = planAppend(log.text, makeBlocks);
     out(`${plan.blocks.map((b) => b.join('\n')).join('\n\n')}\n`);
     if (plan.removedExample) err('note: the example entry of the template would be removed.');
     err('Dry run: nothing was written.');
@@ -935,12 +1052,7 @@ async function cmdAdd({ opts, args }) {
   }
 
   // The log is read again under the lock: another run may have added entries since it was first read.
-  const plan = withLock(log.file, () => {
-    const original = fs.readFileSync(log.file);
-    const result = planAppend(original.toString('utf8'), lessons);
-    commitPlan(log.file, original, result);
-    return result;
-  });
+  const plan = appendUnderLock(log.file, makeBlocks);
   out(`${plan.ids.join(' ')}\n`);
   if (plan.removedExample) err('note: removed the example entry of the template.');
   lessons.forEach((lesson, i) => {
@@ -949,6 +1061,53 @@ async function cmdAdd({ opts, args }) {
         + `only if they agree, run: ${shareCommand(plan.ids[i], opts)}`);
     }
   });
+  return 0;
+}
+
+function cmdMark({ opts, args }) {
+  if (args.length !== 1) throw usageError('mark needs one L-id, for example L-007.');
+  const id = parseId(args[0]);
+  if (!id || id.kind !== 'L') throw usageError(`"${args[0]}" is not a project lesson id; mark takes an L-id such as L-007.`);
+  const kinds = ['skill', 'scope', 'share'].filter((name) => opts[name] !== undefined);
+  if (kinds.length !== 1) throw usageError('mark needs exactly one of --skill, --scope or --share.');
+  const kind = kinds[0];
+  let value;
+  if (kind === 'skill') {
+    value = flatten(opts.skill);
+    if (!value) throw new CliError('skill must not be empty.');
+    const problem = skillProblem(value);
+    if (problem) throw new CliError(problem);
+  } else if (kind === 'scope') {
+    value = opts.scope.trim().toLowerCase();
+    if (value !== 'generic' && value !== 'project') throw new CliError('--scope must be generic or project.', 2);
+  } else {
+    value = opts.share.trim().toLowerCase();
+    if (!SHARE_VALUES.includes(value)) throw new CliError(`--share must be one of: ${SHARE_VALUES.join(', ')}.`, 2);
+  }
+  const date = opts.date === undefined ? today() : opts.date.trim();
+  if (!isDate(date)) throw new CliError('--date must be a real day written YYYY-MM-DD.', 2);
+  const note = opts.note === undefined ? '' : flatten(opts.note);
+
+  const log = requireLog(opts);
+  const makeBlocks = recordBlocks({ target: id.num, kind, value, note, date });
+  if (opts['dry-run']) {
+    const plan = planAppend(log.text, makeBlocks);
+    out(`${plan.blocks.map((b) => b.join('\n')).join('\n\n')}\n`);
+    if (plan.removedExample) err('note: the example entry of the template would be removed.');
+    err('Dry run: nothing was written.');
+    return 0;
+  }
+
+  const plan = appendUnderLock(log.file, makeBlocks);
+  out(`${plan.ids.join(' ')}\n`);
+  if (plan.removedExample) err('note: removed the example entry of the template.');
+  if (kind === 'scope' && value === 'generic') {
+    const state = entryStates(parseEntries(fs.readFileSync(log.file, 'utf8'))).get(id.num);
+    if (state && isPendingState(state)) {
+      err(`hint: ${canonicalId(id.num)} is now generic and no skill covers it fully. It is listed by pending --shareable, `
+        + 'to be offered only if it was written in this conversation or the user asks.');
+    }
+  }
   return 0;
 }
 

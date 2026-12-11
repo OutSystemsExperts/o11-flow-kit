@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.resolve(here, '../skills/outsystems-mcp-pitfalls/scripts/lessons.mjs');
+const PREVIOUS = path.resolve(here, 'fixtures/lessons-previous.mjs');
 const FIXTURES = path.join(here, 'fixtures');
 // A checkout on Windows may turn the fixtures into CRLF files: the tests ask for LF and build CRLF twins themselves.
 const fixture = (name) => fs.readFileSync(path.join(FIXTURES, name), 'utf8').replace(/\r\n/g, '\n');
@@ -110,10 +111,11 @@ const LEGACY_TEMPLATE = fixture('legacy-template.md');
 // ---------------------------------------------------------------- usage
 
 describe('usage', () => {
-  const commands = ['pending', 'show', 'add', 'check', 'share', 'help'];
+  const commands = ['pending', 'show', 'add', 'check', 'share', 'mark', 'help'];
   const options = [
     '--area', '--full', '--json', '--project-only', '--generic-only', '--file', '--dry-run',
     '--strict', '--repo', '--log', '--generic',
+    '--skill', '--scope', '--share', '--note', '--date',
   ];
 
   for (const flag of ['help', '--help', '-h']) {
@@ -2520,5 +2522,341 @@ describe('records and supersedes: reading', () => {
     assert.match(showA.stdout, /### R-001/);
     assert.match(showA.stdout, /a note/);
     assert.doesNotMatch(showA.stdout, /\r/);
+  });
+});
+
+// ---------------------------------------------------------------- mark
+
+/** One child process of the script, the way the concurrency tests start one. */
+function child(proj, args, input) {
+  return new Promise((resolve, reject) => {
+    const c = spawn(process.execPath, [SCRIPT, ...args], {
+      cwd: proj.root,
+      env: { ...process.env, O11_LESSONS_LOCK_WAIT_MS: '60000' },
+    });
+    let stdout = '';
+    let stderr = '';
+    c.stdout.on('data', (d) => { stdout += d; });
+    c.stderr.on('data', (d) => { stderr += d; });
+    c.on('error', reject);
+    c.on('close', (status) => resolve({ status, stdout, stderr }));
+    c.stdin.end(input ?? '');
+  });
+}
+
+describe('mark', () => {
+  const skill = 'covered (outsystems-mcp-pitfalls, section 3)';
+
+  test('mark writes one record of each kind and prints its id', () => {
+    const before = logOf(entry({ id: 'L-001' }));
+    const p = project({ log: before });
+    const skillRecord = record({
+      id: 'R-001', date: '2026-12-09', target: 'L-001', kind: 'skill', value: skill, note: 'folded in',
+    });
+    let r = run(p, ['mark', 'L-001', '--skill', skill, '--date', '2026-12-09', '--note', 'folded\n in']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'R-001\n');
+    assert.equal(read(p.logPath), `${before}\n${skillRecord}\n`);
+
+    const scopeRecord = record({ id: 'R-002', date: '2026-12-09', target: 'L-001', kind: 'scope', value: 'generic' });
+    r = run(p, ['mark', 'L-001', '--scope', 'generic', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'R-002\n');
+    assert.equal(read(p.logPath), `${before}\n${skillRecord}\n\n${scopeRecord}\n`);
+
+    const shareRecord = record({ id: 'R-003', date: '2026-12-09', target: 'L-001', kind: 'share', value: 'declined' });
+    r = run(p, ['mark', 'L-001', '--share', 'declined', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'R-003\n');
+    assert.equal(read(p.logPath), `${before}\n${skillRecord}\n\n${scopeRecord}\n\n${shareRecord}\n`);
+  });
+
+  test('R ids follow the highest R id, whatever the L ids', () => {
+    const before = logOf(
+      entry({ id: 'L-004' }),
+      record({ id: 'R-007', target: 'L-004', kind: 'share', value: 'later' }),
+    );
+    const p = project({ log: before });
+    const r = run(p, ['mark', 'L-004', '--share', 'declined', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'R-008\n');
+    assert.equal(read(p.logPath), `${before}\n${record({ id: 'R-008', date: '2026-12-09', target: 'L-004', kind: 'share', value: 'declined' })}\n`);
+  });
+
+  test('add after mark gives the next L id', () => {
+    const p = project({ log: logOf(entry({ id: 'L-001' })) });
+    assert.equal(run(p, ['mark', 'L-001', '--share', 'later', '--date', '2026-12-09']).stdout, 'R-001\n');
+    const r = add(p, lesson());
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'L-002\n');
+  });
+
+  test('a skill value may hold the separator', () => {
+    const p = project({ log: logOf(entry({ id: 'L-001', skill: 'not in any skill yet' })) });
+    const r = run(p, ['mark', 'L-001', '--skill', 'partial · one variant', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(read(p.logPath), /### R-001 · 2026-12-09 · L-001 · skill · partial · one variant\n/);
+    const [row] = json(run(p, ['pending', '--json', '--project-only']));
+    assert.equal(row.id, 'L-001');
+    assert.equal(row.status, 'partial');
+  });
+
+  test('each refusal writes nothing and leaves no lock', () => {
+    const live = logOf(entry({ id: 'L-001' }), withSupersedes(entry({ id: 'L-002' }), 'L-001'));
+    const cases = [
+      { name: 'no kind', args: ['mark', 'L-002'], code: 2 },
+      { name: 'two kinds', args: ['mark', 'L-002', '--skill', 'partial', '--scope', 'generic'], code: 2 },
+      { name: 'scope', args: ['mark', 'L-002', '--scope', 'other'], code: 2 },
+      { name: 'share', args: ['mark', 'L-002', '--share', 'maybe'], code: 2 },
+      { name: 'date', args: ['mark', 'L-002', '--share', 'later', '--date', '2026-02-30'], code: 2 },
+      { name: 'skill whatever', args: ['mark', 'L-002', '--skill', 'whatever'], code: 1 },
+      { name: 'skill covered', args: ['mark', 'L-002', '--skill', 'covered'], code: 1 },
+      { name: 'missing', args: ['mark', 'L-404', '--scope', 'project'], code: 1 },
+      { name: 'G id', args: ['mark', 'G-001', '--scope', 'project'], code: 2 },
+      { name: 'no id', args: ['mark', '--scope', 'project'], code: 2 },
+      { name: 'superseded', args: ['mark', 'L-001', '--scope', 'project'], code: 1 },
+    ];
+    for (const c of cases) {
+      const p = project({ log: live });
+      const r = run(p, c.args);
+      assert.equal(r.status, c.code, `${c.name}: ${r.stderr}`);
+      assert.equal(r.stdout, '', c.name);
+      assert.equal(read(p.logPath), live, c.name);
+      assert.equal(fs.existsSync(p.lock), false, c.name);
+      if (c.name === 'skill whatever') {
+        for (const s of ['covered', 'partial', 'missing from the official skill', 'new in the skill', 'not in any skill yet']) {
+          assert.ok(r.stderr.includes(s), `${s}\n${r.stderr}`);
+        }
+      }
+      if (c.name === 'skill covered') assert.match(r.stderr, /parentheses/, r.stderr);
+      if (c.name === 'superseded') assert.match(r.stderr, /L-002/, r.stderr);
+    }
+
+    const missingLog = project();
+    const missing = run(missingLog, ['mark', 'L-001', '--scope', 'project']);
+    assert.equal(missing.status, 2);
+    assert.match(missing.stderr, /o11-flow-setup/);
+    assert.equal(missing.stdout, '');
+    assert.equal(fs.existsSync(missingLog.lock), false);
+
+    const open = `${HEADER}\n${entry({ id: 'L-001' })}\n\n\`\`\`\nsome text\n`;
+    const fenced = project({ log: open });
+    const fence = run(fenced, ['mark', 'L-001', '--scope', 'project']);
+    assert.equal(fence.status, 1, fence.stderr);
+    assert.equal(fence.stdout, '');
+    assert.match(fence.stderr, /fence/i);
+    assert.equal(read(fenced.logPath), open);
+    assert.equal(fs.existsSync(fenced.lock), false);
+  });
+
+  test('--dry-run prints the record, writes nothing and works while another run holds the lock', () => {
+    const before = logOf(entry({ id: 'L-001' }));
+    const p = project({ log: before });
+    fs.writeFileSync(p.lock, 'someone else');
+    const r = run(p, ['mark', 'L-001', '--share', 'declined', '--date', '2026-12-09', '--dry-run'], {
+      env: { O11_LESSONS_LOCK_WAIT_MS: '200' },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /### R-001 · 2026-12-09 · L-001 · share · declined/);
+    assert.match(r.stderr, /nothing was written/i);
+    assert.equal(read(p.logPath), before);
+    assert.equal(read(p.lock), 'someone else');
+  });
+
+  test('mark keeps CRLF, the byte order mark and a log without a final line ending', () => {
+    const block = record({ id: 'R-001', date: '2026-12-09', target: 'L-001', kind: 'scope', value: 'project' });
+    const base = logOf(entry({ id: 'L-001' }));
+    const added = (`\n${block}\n`).replace(/\n/g, '\r\n');
+
+    const crlf = base.replace(/\n/g, '\r\n');
+    const p1 = project({ log: crlf });
+    let r = run(p1, ['mark', 'L-001', '--scope', 'project', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(read(p1.logPath), crlf + added);
+    assert.doesNotMatch(read(p1.logPath), /(?<!\r)\n/);
+
+    const p2 = project({ log: `\uFEFF${crlf}` });
+    r = run(p2, ['mark', 'L-001', '--scope', 'project', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    const bomText = read(p2.logPath);
+    assert.ok(bomText.startsWith('\uFEFF'));
+    assert.equal(bomText.split('\uFEFF').length, 2);
+    assert.equal(bomText, `\uFEFF${crlf}${added}`);
+
+    const bare = crlf.trimEnd();
+    const p3 = project({ log: bare });
+    r = run(p3, ['mark', 'L-001', '--scope', 'project', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    const bareText = read(p3.logPath);
+    assert.equal(bareText, bare + (`\n\n${block}\n`).replace(/\n/g, '\r\n'));
+    assert.doesNotMatch(bareText, /(?<!\r)\n/);
+  });
+
+  test('mark on the old template cuts its example like add', () => {
+    const real = entry({ id: 'L-002' });
+    const before = `${LEGACY_TEMPLATE}\n${real}\n`;
+    const p = project({ log: before });
+    const r = run(p, ['mark', 'L-002', '--share', 'declined', '--date', '2026-12-09']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stdout, 'R-001\n');
+    assert.match(r.stderr, /removed the example/);
+    const head = LEGACY_TEMPLATE.slice(0, LEGACY_TEMPLATE.indexOf('Delete this example'));
+    const rec = record({ id: 'R-001', date: '2026-12-09', target: 'L-002', kind: 'share', value: 'declined' });
+    assert.equal(read(p.logPath), `${head}${real}\n\n${rec}\n`);
+    assert.doesNotMatch(read(p.logPath), /Delete this example|YYYY-MM-DD|short title/);
+  });
+
+  test('after --scope generic on an entry no skill covers fully, a hint names pending --shareable', () => {
+    const hinted = run(project({ log: logOf(entry({ id: 'L-001', skill: 'partial', scope: 'project' })) }), ['mark', 'L-001', '--scope', 'generic', '--date', '2026-12-09']);
+    assert.equal(hinted.status, 0, hinted.stderr);
+    assert.match(hinted.stderr, /pending --shareable/);
+
+    const projectScope = run(project({ log: logOf(entry({ id: 'L-001', skill: 'partial', scope: 'generic' })) }), ['mark', 'L-001', '--scope', 'project', '--date', '2026-12-09']);
+    assert.equal(projectScope.status, 0, projectScope.stderr);
+    assert.doesNotMatch(projectScope.stderr, /shareable/);
+
+    const covered = logOf(
+      entry({ id: 'L-001', skill: 'partial', scope: 'project' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'covered (section 3)' }),
+    );
+    const quiet = run(project({ log: covered }), ['mark', 'L-001', '--scope', 'generic', '--date', '2026-12-09']);
+    assert.equal(quiet.status, 0, quiet.stderr);
+    assert.equal(quiet.stdout, 'R-002\n');
+    assert.doesNotMatch(quiet.stderr, /shareable/);
+  });
+
+  test('six adds and six marks at once all land', async () => {
+    const p = project({ log: logOf(entry({ id: 'L-001' })) });
+    const jobs = [
+      ...Array.from({ length: 6 }, (_, i) => child(p, ['add'], JSON.stringify(lesson({ title: `Concurrent ${i}` })))),
+      ...Array.from({ length: 6 }, () => child(p, ['mark', 'L-001', '--share', 'later', '--date', '2026-12-09'])),
+    ];
+    const results = await Promise.all(jobs);
+    for (const r of results) assert.equal(r.status, 0, r.stderr);
+    const ids = results.map((r) => r.stdout.trim());
+    assert.deepEqual(ids.filter((id) => id.startsWith('L-')).sort(), ['L-002', 'L-003', 'L-004', 'L-005', 'L-006', 'L-007']);
+    assert.deepEqual(ids.filter((id) => id.startsWith('R-')).sort(), ['R-001', 'R-002', 'R-003', 'R-004', 'R-005', 'R-006']);
+    const check = run(p, ['check']);
+    assert.equal(check.status, 0, check.stdout);
+    assert.match(check.stdout, /0 errors/);
+    assert.equal(fs.existsSync(p.lock), false);
+  });
+});
+
+// ---------------------------------------------------------------- add: supersedes
+
+describe('add: supersedes', () => {
+  const firstField = (text, id) => {
+    const lines = text.slice(text.indexOf(`### ${id} `)).split('\n');
+    return lines.slice(1).find((line) => line.startsWith('- **'));
+  };
+
+  test('supersedes as a string, a list of ids in a string, or a JSON list', () => {
+    const before = logOf(entry({ id: 'L-001' }), entry({ id: 'L-002' }));
+
+    const asString = project({ log: before });
+    let r = add(asString, lesson({ supersedes: 'L-001, L-002' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(firstField(read(asString.logPath), 'L-003'), '- **Supersedes:** L-001, L-002');
+
+    const asList = project({ log: before });
+    r = add(asList, lesson({ supersedes: ['L-001', 'L-002'] }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(firstField(read(asList.logPath), 'L-003'), '- **Supersedes:** L-001, L-002');
+
+    const shortId = project({ log: before });
+    r = add(shortId, lesson({ supersedes: 'l-1' }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(firstField(read(shortId.logPath), 'L-003'), '- **Supersedes:** L-001');
+
+    const deduped = project({ log: before });
+    r = add(deduped, lesson({ supersedes: ['l-1', 'L-001', 'L-002'] }));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(firstField(read(deduped.logPath), 'L-003'), '- **Supersedes:** L-001, L-002');
+
+    const listed = json(run(asString, ['pending', '--json', '--project-only']));
+    assert.deepEqual(listed.map((row) => row.id), ['L-003']);
+  });
+
+  test('supersedes refusals write nothing', () => {
+    const before = logOf(entry({ id: 'L-001' }), withSupersedes(entry({ id: 'L-002' }), 'L-001'));
+    const cases = [
+      { name: 'missing', payload: lesson({ supersedes: 'L-404' }), stderr: /missing/ },
+      { name: 'already superseded', payload: lesson({ supersedes: 'L-001' }), stderr: /superseded by L-002/ },
+      { name: 'created in this batch', payload: [lesson(), lesson({ supersedes: 'L-003' })], stderr: /batch/ },
+      { name: 'twice in this batch', payload: [lesson({ supersedes: 'L-002' }), lesson({ supersedes: 'L-002' })], stderr: /twice/ },
+      { name: 'not an id', payload: lesson({ supersedes: 'nope' }), stderr: /nope/ },
+    ];
+    for (const c of cases) {
+      const p = project({ log: before });
+      const r = add(p, c.payload);
+      assert.equal(r.status, 1, `${c.name}: ${r.stderr}`);
+      assert.equal(r.stdout, '', c.name);
+      assert.equal(read(p.logPath), before, c.name);
+      assert.equal(fs.existsSync(p.lock), false, c.name);
+      assert.match(r.stderr, c.stderr, `${c.name}: ${r.stderr}`);
+      const dry = run(p, ['add', '--dry-run'], { input: JSON.stringify(c.payload) });
+      assert.equal(dry.status, 1, `${c.name} dry-run: ${dry.stderr}`);
+      assert.equal(read(p.logPath), before, c.name);
+      assert.match(dry.stderr, c.stderr, `${c.name} dry-run: ${dry.stderr}`);
+    }
+  });
+
+  test('two adds at once that supersede the same entry: one lands, the other is refused', async () => {
+    const p = project({ log: logOf(entry({ id: 'L-001' })) });
+    const [a, b] = await Promise.all([
+      child(p, ['add'], JSON.stringify(lesson({ title: 'One', supersedes: 'L-001' }))),
+      child(p, ['add'], JSON.stringify(lesson({ title: 'Two', supersedes: 'L-001' }))),
+    ]);
+    const statuses = [a.status, b.status].sort();
+    assert.deepEqual(statuses, [0, 1], `${a.stderr}\n${b.stderr}`);
+    const refused = a.status === 1 ? a : b;
+    const landed = a.status === 0 ? a : b;
+    assert.equal(landed.stdout, 'L-002\n');
+    assert.match(refused.stderr, /superseded by L-002/);
+    assert.equal((read(p.logPath).match(/### L-/g) ?? []).length, 2);
+    assert.equal(fs.existsSync(p.lock), false);
+  });
+});
+
+describe('the previous script reads a new log', () => {
+  test('the previous script reads a log written by this one', () => {
+    const p = project({ log: HEADER });
+    assert.equal(add(p, lesson({ title: 'First' })).status, 0);
+    assert.equal(add(p, lesson({ title: 'Second', supersedes: 'L-001' })).status, 0);
+    assert.equal(run(p, ['mark', 'L-002', '--skill', 'covered (outsystems-mcp-pitfalls, section 3)', '--date', '2026-12-09']).status, 0);
+    assert.equal(run(p, ['mark', 'L-002', '--scope', 'project', '--date', '2026-12-09']).status, 0);
+    assert.equal(run(p, ['mark', 'L-002', '--share', 'declined', '--date', '2026-12-09']).status, 0);
+
+    const prev = (args, input) => spawnSync(process.execPath, [PREVIOUS, ...args, '--generic', p.genericPath], {
+      cwd: p.root, encoding: 'utf8', input,
+    });
+    const check = prev(['check']);
+    assert.equal(check.status, 0, check.stderr);
+    assert.match(check.stdout, /^\d+ entries, 0 errors/);
+
+    const pending = prev(['pending', '--project-only', '--json']);
+    assert.equal(pending.status, 0, pending.stderr);
+    assert.deepEqual(JSON.parse(pending.stdout).map((row) => row.id).sort(), ['L-001', 'L-002']);
+
+    const show = prev(['show', 'L-002']);
+    assert.equal(show.status, 0, show.stderr);
+    assert.match(show.stdout, /Second/);
+    assert.doesNotMatch(show.stdout, /### R-/);
+
+    const snapshot = read(p.logPath);
+    const added = prev(['add'], JSON.stringify(lesson({ title: 'From the previous script' })));
+    assert.equal(added.status, 0, added.stderr);
+    assert.equal(added.stdout, 'L-003\n');
+    assert.ok(read(p.logPath).startsWith(snapshot));
+    assert.match(read(p.logPath), /### L-003 · /);
+
+    const again = run(p, ['check']);
+    assert.equal(again.status, 0, again.stdout);
+    assert.match(again.stdout, /0 errors/);
+    const now = json(run(p, ['pending', '--json', '--project-only']));
+    assert.deepEqual(now.map((row) => row.id), ['L-003']);
+    assert.match(run(p, ['show', 'L-002']).stdout, /### R-001 · /);
+    assert.match(run(p, ['show', 'L-001']).stderr, /superseded by L-002/);
   });
 });
