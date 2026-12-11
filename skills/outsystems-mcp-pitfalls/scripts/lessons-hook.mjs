@@ -175,8 +175,32 @@ function decodeStdin(buffer) {
   return text.charCodeAt(0) === 0xfeff ? text.slice(1) : text;
 }
 
-function readEvent() {
-  const raw = decodeStdin(fs.readFileSync(0));
+/** Every byte of stdin. A pipe reports current position only when `position` is null. */
+function readStdin() {
+  const chunks = [];
+  const buf = Buffer.alloc(65536);
+  for (;;) {
+    let n;
+    try {
+      n = fs.readSync(0, buf, 0, buf.length, null);
+    } catch (err) {
+      if (err && (err.code === 'EOF' || err.code === 'EPIPE' || err.code === 'EBADF')) break;
+      throw err;
+    }
+    if (!n) break;
+    chunks.push(Buffer.from(buf.subarray(0, n)));
+  }
+  return chunks.length === 1 ? chunks[0] : Buffer.concat(chunks);
+}
+
+function eventBytes(given) {
+  if (Buffer.isBuffer(given)) return given;
+  if (typeof given === 'string') return Buffer.from(given);
+  return readStdin();
+}
+
+function readEvent(given) {
+  const raw = decodeStdin(eventBytes(given));
   if (raw.trim() === '') return null;
   const event = JSON.parse(raw);
   if (!event || typeof event !== 'object' || Array.isArray(event)) return null;
@@ -197,10 +221,10 @@ function loadState(file) {
   }
 }
 
-function run(mode) {
+function run(mode, given) {
   if (process.env.O11_LESSONS_HOOK === 'off') return;
   if (!MODES.has(mode)) return;
-  const event = readEvent();
+  const event = readEvent(given);
   if (!event) return;
 
   const dir = stateDirectory();
@@ -255,10 +279,14 @@ function run(mode) {
   if (output) emit(output);
 }
 
-/** Reads one event from stdin. Never throws and never rejects. */
-export async function main(mode) {
+/**
+ * Reads one event from stdin, or from `given` when the caller already read it.
+ * The settings command reads stdin before the import and passes the bytes: on Node 18 a Windows
+ * pipe does not keep bytes that arrive before that read. Never throws and never rejects.
+ */
+export async function main(mode, given) {
   try {
-    run(mode);
+    run(mode, given);
   } catch {
     // Silence. The hook must not get in the way.
   }

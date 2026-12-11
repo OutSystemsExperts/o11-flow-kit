@@ -336,10 +336,19 @@ function runInPowerShell(command, projectDir, env, mode) {
   return { status: r.status, stdout: decodeHostText(r.stdout), stderr: decodeHostText(r.stderr) };
 }
 
+function jsonOut(r) {
+  try {
+    return JSON.parse(r.stdout);
+  } catch (err) {
+    const stdout = typeof r.stdout === 'string' ? r.stdout : String(r.stdout);
+    throw new Error(`${err.message}; status ${r.status}; stdout ${JSON.stringify(stdout)}; stderr ${JSON.stringify(r.stderr)}`);
+  }
+}
+
 function assertReminder(r) {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stderr, '');
-  const out = JSON.parse(r.stdout);
+  const out = jsonOut(r);
   assert.deepEqual(Object.keys(out), ['hookSpecificOutput']);
   assert.equal(out.hookSpecificOutput.hookEventName, 'PostToolUseFailure');
   assert.match(out.hookSpecificOutput.additionalContext, /A Service Studio MCP call failed\./);
@@ -349,7 +358,7 @@ function assertReminder(r) {
 function assertBlock(r) {
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stderr, '');
-  const out = JSON.parse(r.stdout);
+  const out = jsonOut(r);
   assert.equal(out.decision, 'block');
   assert.match(out.reason, /A Service Studio MCP call failed \(1\)/);
 }
@@ -411,6 +420,9 @@ describe('the hook entries the setup skill installs', () => {
       assert.equal(command.slice('node -e "'.length, -1).includes('"'), false, command);
       assert.equal(/[$\\`%!]/.test(command), false, command);
       assert.equal(command.includes('lessons-hook.mjs'), true, command);
+      // Node 18 drops bytes that arrive on a Windows pipe before the read. Read them before the import.
+      assert.equal(command.includes('f.readSync(0,'), true, command);
+      assert.equal(command.includes(',raw)'), true, command);
       assert.equal(command.split(`'${mode}'`).length, 2, command);
       same.push(command.replace(`'${mode}'`, "'MODE'"));
     }
