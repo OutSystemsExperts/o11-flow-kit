@@ -73,6 +73,19 @@ const HEADER = '# Lessons log\n\nIntro.\n\n## Entries\n';
 /** A whole log: the header, then each entry after a blank line. */
 const logOf = (...blocks) => HEADER + blocks.map((b) => `\n${b}\n`).join('');
 
+/** One review record as a block of lines (no trailing newline). A note adds the Note line. */
+function record({ id, date = '2026-12-08', target, kind, value, note }) {
+  const lines = [`### ${id} · ${date} · ${target} · ${kind} · ${value}`];
+  if (note) lines.push(`- **Note:** ${note}`);
+  return lines.join('\n');
+}
+
+/** The entry block with a Supersedes line as its first field. */
+function withSupersedes(block, ids) {
+  const [head, ...rest] = block.split('\n');
+  return [head, `- **Supersedes:** ${ids}`, ...rest].join('\n');
+}
+
 const lesson = (over = {}) => ({
   date: '2026-11-11', area: 'ui', title: 'A new lesson', symptom: 'It broke', cause: 'A reason',
   resolution: 'A fix', skill: 'not in any skill yet', scope: 'project', ...over,
@@ -628,7 +641,7 @@ describe('add: what is written', () => {
     const [row] = json(run(p, ['pending', '--json', '--project-only']));
     assert.deepEqual(row, {
       id: 'L-001', source: 'project', date: '2026-11-11', phase: 'Phase 3', area: 'ui', title: 'Round trip',
-      status: 'partial', scope: 'project',
+      status: 'partial', scope: 'project', share: null, supersedes: [],
       fields: {
         symptom: 'It broke', cause: 'A reason', resolution: 'A fix', cost: '3 rounds',
         skill: 'partial: one variant', scope: 'project', evidence: 'ev', slide: 'no',
@@ -1270,12 +1283,15 @@ describe('pending', () => {
     assert.ok(Array.isArray(rows));
     assert.equal(rows.length, 8);
     const g = rows[0];
-    assert.deepEqual(Object.keys(g).sort(), ['area', 'date', 'fields', 'id', 'phase', 'scope', 'source', 'status', 'title']);
+    assert.deepEqual(Object.keys(g).sort(), ['area', 'date', 'fields', 'id', 'phase', 'scope', 'share', 'source', 'status', 'supersedes', 'title']);
     assert.deepEqual([g.id, g.source, g.date, g.phase, g.area, g.status, g.scope], ['G-001', 'generic', '2026-11-01', null, 'ui', null, 'generic']);
+    assert.equal(g.share, null);
+    assert.deepEqual(g.supersedes, []);
     assert.equal(g.fields.symptom, 'The list was cut off at the bottom of the screen.');
     assert.equal(g.fields.cause, 'The container had a fixed height and hidden overflow.');
     const l = rows.find((r) => r.id === 'L-009');
-    assert.deepEqual([l.source, l.phase, l.status, l.scope], ['project', 'Phase 2', 'partial', 'generic']);
+    assert.deepEqual([l.source, l.phase, l.status, l.scope, l.share], ['project', 'Phase 2', 'partial', 'generic', null]);
+    assert.deepEqual(l.supersedes, []);
     assert.equal(l.fields.skill, 'Partial');
     assert.equal(rows.find((r) => r.id === 'L-003').scope, 'project');
   });
@@ -2151,5 +2167,358 @@ describe('finding the log', () => {
     const dry = spawnSync(process.execPath, [installed, 'add', '--dry-run', '--file', file], { cwd: p.root, encoding: 'utf8' });
     assert.equal(dry.status, 0, dry.stderr);
     assert.ok(dry.stdout.includes('### L-002 · '));
+  });
+});
+
+// ---------------------------------------------------------------- records and supersedes
+
+describe('records and supersedes: reading', () => {
+  const COVERED = 'covered (outsystems-mcp-pitfalls, section 3)';
+  const rows = (log) => json(run(project({ log }), ['pending', '--project-only', '--json']));
+
+  test('a skill record takes an entry out of pending, and the last record wins', () => {
+    const base = entry({ id: 'L-001' });
+    const covered = record({ id: 'R-001', target: 'L-001', kind: 'skill', value: COVERED });
+    const partial = record({ id: 'R-002', target: 'L-001', kind: 'skill', value: 'partial' });
+    assert.deepEqual(rows(logOf(base, covered)), []);
+    const shown = rows(logOf(base, covered, partial));
+    assert.deepEqual(shown.map((r) => r.id), ['L-001']);
+    assert.equal(shown[0].status, 'partial');
+  });
+
+  test('a record that names an entry written after it has no effect', () => {
+    const log = logOf(
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: COVERED }),
+      entry({ id: 'L-001', skill: 'partial' }),
+    );
+    const shown = rows(log);
+    assert.deepEqual(shown.map((r) => r.id), ['L-001']);
+    assert.equal(shown[0].status, 'partial');
+  });
+
+  test('a record of unknown kind, unknown value or a missing target has no effect', () => {
+    const log = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      record({ id: 'R-001', target: 'L-099', kind: 'skill', value: COVERED }),
+      record({ id: 'R-002', target: 'L-001', kind: 'colour', value: 'blue' }),
+      record({ id: 'R-003', target: 'L-001', kind: 'share', value: 'never' }),
+    );
+    const shown = rows(log);
+    assert.deepEqual(shown.map((r) => r.id), ['L-001']);
+    assert.equal(shown[0].status, 'partial');
+    assert.equal(shown[0].share, null);
+  });
+
+  test('a skill record whose value add would refuse has no effect', () => {
+    const log = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'covered' }),
+    );
+    const shown = rows(log);
+    assert.deepEqual(shown.map((r) => r.id), ['L-001']);
+    assert.equal(shown[0].status, 'partial');
+  });
+
+  test('a scope record sets the scope of the state', () => {
+    const log = logOf(
+      entry({ id: 'L-001', scope: 'generic', skill: 'partial' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'project' }),
+    );
+    assert.equal(rows(log)[0].scope, 'project');
+  });
+
+  test('a Scope line that begins with the word generic or project is read as that scope', () => {
+    const log = logOf(
+      entry({ id: 'L-001', scope: 'generic (any project)' }),
+      entry({ id: 'L-002', scope: 'Project-specific' }),
+      entry({ id: 'L-003', scope: 'everywhere' }),
+    );
+    assert.deepEqual(rows(log).map((r) => r.scope), ['generic', 'project', null]);
+  });
+
+  test('a superseded entry is not listed, its correction is', () => {
+    const log = logOf(entry({ id: 'L-001' }), withSupersedes(entry({ id: 'L-002' }), 'L-001'));
+    assert.deepEqual(rows(log).map((r) => r.id), ['L-002']);
+  });
+
+  test('a chain lists only the last entry', () => {
+    const log = logOf(
+      entry({ id: 'L-001' }),
+      withSupersedes(entry({ id: 'L-002' }), 'L-001'),
+      withSupersedes(entry({ id: 'L-003' }), 'L-002'),
+    );
+    assert.deepEqual(rows(log).map((r) => r.id), ['L-003']);
+  });
+
+  test('Supersedes naming the entry itself, a later entry or a missing entry has no effect', () => {
+    const itself = rows(logOf(withSupersedes(entry({ id: 'L-001' }), 'L-001')));
+    assert.deepEqual(itself.map((r) => r.id), ['L-001']);
+    assert.deepEqual(itself[0].supersedes, []);
+
+    const later = rows(logOf(withSupersedes(entry({ id: 'L-001' }), 'L-002'), entry({ id: 'L-002' })));
+    assert.deepEqual(later.map((r) => r.id), ['L-001', 'L-002']);
+    assert.deepEqual(later[0].supersedes, []);
+
+    const missing = rows(logOf(entry({ id: 'L-001' }), withSupersedes(entry({ id: 'L-002' }), 'L-099')));
+    assert.deepEqual(missing.map((r) => r.id), ['L-001', 'L-002']);
+    assert.deepEqual(missing[1].supersedes, []);
+  });
+
+  test('two later entries naming the same id: the first supersedes it', () => {
+    const log = logOf(
+      entry({ id: 'L-001' }),
+      withSupersedes(entry({ id: 'L-002' }), 'L-001'),
+      withSupersedes(entry({ id: 'L-003' }), 'L-001'),
+    );
+    assert.deepEqual(rows(log).map((r) => r.id), ['L-002', 'L-003']);
+    const shown = run(project({ log }), ['show', 'L-001']);
+    assert.match(shown.stderr, /L-001.*superseded by L-002/);
+    assert.doesNotMatch(shown.stderr, /L-003/);
+  });
+
+  test('--json rows carry share and supersedes', () => {
+    const log = logOf(entry({ id: 'L-001' }), withSupersedes(entry({ id: 'L-002' }), 'L-001'));
+    const listed = json(run(project({ log, generic: GENERIC_FIXTURE }), ['pending', '--json']));
+    const g = listed.find((r) => r.id === 'G-001');
+    assert.deepEqual(Object.keys(g).sort(), [
+      'area', 'date', 'fields', 'id', 'phase', 'scope', 'share', 'source', 'status', 'supersedes', 'title',
+    ]);
+    assert.equal(g.share, null);
+    assert.deepEqual(g.supersedes, []);
+    const l2 = listed.find((r) => r.id === 'L-002');
+    assert.deepEqual(l2.supersedes, ['L-001']);
+    assert.equal(l2.share, null);
+    assert.equal(listed.find((r) => r.id === 'L-001'), undefined);
+  });
+
+  test('the share state is inherited through Supersedes, through a chain, and closed answers win', () => {
+    const l1 = entry({ id: 'L-001' });
+    const l2 = entry({ id: 'L-002' });
+    const l3 = withSupersedes(entry({ id: 'L-003' }), 'L-001, L-002');
+    const l4 = withSupersedes(entry({ id: 'L-004' }), 'L-003');
+    const declined = record({ id: 'R-001', target: 'L-001', kind: 'share', value: 'declined' });
+    const later = record({ id: 'R-002', target: 'L-002', kind: 'share', value: 'later' });
+    const override = record({ id: 'R-003', target: 'L-004', kind: 'share', value: 'prepared' });
+
+    const merged = rows(logOf(l1, l2, l3, declined, later));
+    assert.deepEqual(merged.map((r) => r.id), ['L-003']);
+    assert.equal(merged[0].share, 'declined');
+
+    const chain = rows(logOf(l1, l2, l3, l4, declined, later));
+    assert.deepEqual(chain.map((r) => r.id), ['L-004']);
+    assert.equal(chain[0].share, 'declined');
+
+    const own = rows(logOf(l1, l2, l3, l4, declined, later, override));
+    assert.equal(own[0].share, 'prepared');
+
+    const reversed = rows(logOf(
+      l1,
+      l2,
+      l3,
+      record({ id: 'R-001', target: 'L-001', kind: 'share', value: 'later' }),
+      record({ id: 'R-002', target: 'L-002', kind: 'share', value: 'declined' }),
+    ));
+    assert.equal(reversed[0].share, 'declined');
+  });
+
+  test('a record in another case or without leading zeros takes effect', () => {
+    const log = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      record({ id: 'R-1', target: 'l-1', kind: 'SKILL', value: 'COVERED (outsystems-mcp-pitfalls, section 3)' }),
+    );
+    assert.deepEqual(rows(log), []);
+  });
+
+  test('a record whose R id repeats or goes down still takes effect', () => {
+    const repeated = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: COVERED }),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'partial' }),
+    );
+    assert.equal(rows(repeated)[0].status, 'partial');
+    const repeatedCheck = run(project({ log: repeated }), ['check']);
+    assert.equal(repeatedCheck.status, 1);
+    assert.match(repeatedCheck.stdout, /R-001: error: .*duplicate/);
+
+    const decreased = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      record({ id: 'R-002', target: 'L-001', kind: 'skill', value: COVERED }),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'not in any skill yet' }),
+    );
+    assert.equal(rows(decreased)[0].status, 'none');
+    const decreasedCheck = run(project({ log: decreased }), ['check']);
+    assert.equal(decreasedCheck.status, 1);
+    assert.match(decreasedCheck.stdout, /R-001: error: .*must increase/);
+    assert.match(decreasedCheck.stdout, /^1 entries,/);
+  });
+
+  test('show prints the entry, then its records, verbatim and in file order', () => {
+    const e1 = entry({ id: 'L-001' });
+    const e2 = entry({ id: 'L-002' });
+    const r1 = record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'partial', note: 'first pass' });
+    const other = record({ id: 'R-002', target: 'L-002', kind: 'scope', value: 'project' });
+    const r2 = record({ id: 'R-003', target: 'L-001', kind: 'share', value: 'later' });
+    const p = project({ log: logOf(e1, e2, r1, other, r2) });
+    const one = run(p, ['show', 'L-001']);
+    assert.equal(one.status, 0, one.stderr);
+    assert.equal(one.stdout, `${e1}\n${r1}\n${r2}\n`);
+    assert.doesNotMatch(one.stdout, /R-002/);
+    const both = run(p, ['show', 'L-001', 'L-002']);
+    assert.equal(both.stdout, `${e1}\n${r1}\n${r2}\n\n${e2}\n${other}\n`);
+  });
+
+  test('show on a superseded entry notes the newer one on stderr only', () => {
+    const old = entry({ id: 'L-003' });
+    const log = logOf(old, withSupersedes(entry({ id: 'L-014' }), 'L-003'));
+    const r = run(project({ log }), ['show', 'L-003']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stderr, /L-003.*superseded by L-014/);
+    assert.equal(r.stdout, `${old}\n`);
+    assert.doesNotMatch(r.stdout, /superseded/);
+  });
+
+  test('a record heading ends the entry above it', () => {
+    const above = entry({ id: 'L-001', skill: 'partial', evidence: null });
+    const rec = record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'project' });
+    const log = logOf(`${above}\n${rec}\n- **Evidence:** below the record`);
+    const [row] = rows(log);
+    assert.equal(row.fields.skill, 'partial');
+    assert.equal(row.fields.evidence, undefined);
+    assert.equal(row.scope, 'project');
+    const shown = run(project({ log }), ['show', 'L-001']).stdout;
+    assert.equal(shown.split(rec)[0], `${above}\n`);
+  });
+
+  test('check reports every new record and Supersedes error', () => {
+    const cases = [
+      [
+        'target missing',
+        logOf(entry({ id: 'L-001' }), record({ id: 'R-001', target: 'L-099', kind: 'skill', value: 'partial' })),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*missing/,
+      ],
+      [
+        'target written after',
+        logOf(record({ id: 'R-001', target: 'L-001', kind: 'skill', value: COVERED }), entry({ id: 'L-001' })),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*written after/,
+      ],
+      [
+        'unknown kind',
+        logOf(entry({ id: 'L-001' }), record({ id: 'R-001', target: 'L-001', kind: 'colour', value: 'blue' })),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*kind "colour" is unknown/,
+      ],
+      [
+        'unknown value',
+        logOf(entry({ id: 'L-001' }), record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'everywhere' })),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*value "everywhere" is unknown/,
+      ],
+      [
+        'malformed heading',
+        logOf(entry({ id: 'L-001' }), '### R-001 · 2026-12-08 · L-001'),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*malformed/,
+      ],
+      [
+        'target not an L id',
+        logOf(entry({ id: 'L-001' }), record({ id: 'R-001', target: 'banana', kind: 'skill', value: 'partial' })),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*not an L id/,
+      ],
+      [
+        'repeated R id',
+        logOf(
+          entry({ id: 'L-001' }),
+          record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'generic' }),
+          record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'project' }),
+        ),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*duplicate/,
+      ],
+      [
+        'decreasing R id',
+        logOf(
+          entry({ id: 'L-001' }),
+          record({ id: 'R-002', target: 'L-001', kind: 'scope', value: 'generic' }),
+          record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'project' }),
+        ),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*must increase/,
+      ],
+      [
+        'entry field lines under a record',
+        logOf(entry({ id: 'L-001' }), `${record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'partial' })}\n- **Symptom:** left under the record`),
+        '1 entries, 1 errors, 0 warnings',
+        /R-001: error: .*inside an entry/,
+      ],
+      [
+        'Supersedes missing',
+        logOf(withSupersedes(entry({ id: 'L-001' }), 'L-099')),
+        '1 entries, 1 errors, 0 warnings',
+        /L-001: error: .*Supersedes.*missing/,
+      ],
+      [
+        'Supersedes later',
+        logOf(withSupersedes(entry({ id: 'L-001' }), 'L-002'), entry({ id: 'L-002' })),
+        '2 entries, 1 errors, 0 warnings',
+        /L-001: error: .*Supersedes.*written after/,
+      ],
+      [
+        'Supersedes itself',
+        logOf(withSupersedes(entry({ id: 'L-001' }), 'L-001')),
+        '1 entries, 1 errors, 0 warnings',
+        /L-001: error: .*Supersedes.*this entry/,
+      ],
+      [
+        'Supersedes not an id',
+        logOf(withSupersedes(entry({ id: 'L-001' }), 'nope')),
+        '1 entries, 1 errors, 0 warnings',
+        /L-001: error: .*Supersedes.*not an L id/,
+      ],
+    ];
+    for (const [name, log, summary, pattern] of cases) {
+      const r = run(project({ log }), ['check']);
+      assert.equal(r.status, 1, name);
+      assert.equal(r.stdout.split('\n')[0], summary, `${name}\n${r.stdout}`);
+      assert.match(r.stdout, pattern, `${name}\n${r.stdout}`);
+    }
+  });
+
+  test('a clean log with records and Supersedes passes check --strict', () => {
+    const log = logOf(
+      entry({ id: 'L-001' }),
+      withSupersedes(entry({ id: 'L-002', scope: 'project' }), 'L-001'),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: COVERED, note: 'folded in' }),
+      record({ id: 'R-002', target: 'L-002', kind: 'share', value: 'prepared' }),
+    );
+    const r = run(project({ log }), ['check', '--strict']);
+    assert.equal(r.status, 0, r.stdout);
+    assert.equal(r.stdout, '2 entries, 0 errors, 0 warnings\n');
+  });
+
+  test('a CRLF log with a byte order mark and records reads like its LF twin', () => {
+    const lf = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      withSupersedes(entry({ id: 'L-002', skill: 'partial' }), 'L-001'),
+      record({ id: 'R-001', target: 'L-001', kind: 'share', value: 'declined', note: 'a note' }),
+      record({ id: 'R-002', target: 'L-002', kind: 'scope', value: 'project' }),
+    );
+    const a = project({ log: lf });
+    const b = project({ log: `\uFEFF${lf.replace(/\n/g, '\r\n')}` });
+    const pendingA = run(a, ['pending', '--json', '--project-only']);
+    const pendingB = run(b, ['pending', '--json', '--project-only']);
+    assert.equal(pendingB.stdout, pendingA.stdout);
+    assert.deepEqual(json(pendingA).map((r) => r.id), ['L-002']);
+    assert.equal(json(pendingA)[0].scope, 'project');
+    assert.equal(json(pendingA)[0].share, 'declined');
+    const showA = run(a, ['show', 'L-001', 'L-002']);
+    const showB = run(b, ['show', 'L-001', 'L-002']);
+    assert.equal(showB.status, showA.status);
+    assert.equal(showB.stdout, showA.stdout);
+    assert.match(showA.stdout, /### R-001/);
+    assert.match(showA.stdout, /a note/);
+    assert.doesNotMatch(showA.stdout, /\r/);
   });
 });

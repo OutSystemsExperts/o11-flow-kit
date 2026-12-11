@@ -95,6 +95,9 @@ const EXAMPLE_FIELDS = ['symptom', 'cause', 'resolution', 'skill'];
 const PLACEHOLDER_NOTE = /^Delete this example when you add your first entry\.?\s*$/i;
 const FIELD_NAMES = ['date', 'phase', 'area', 'title', 'symptom', 'cause', 'resolution', 'skill', 'scope', 'cost', 'evidence', 'slide'];
 const SHARED_FIELDS = ['area', 'title', 'symptom', 'cause', 'resolution'];
+// A line of one of these under a record heading means the record was written inside an entry.
+const ENTRY_LINE_FIELDS = new Set([...FIELD_NAMES, 'supersedes']);
+const SHARE_VALUES = ['declined', 'submitted', 'prepared', 'later'];
 
 const DEFAULT_REPO = 'OutSystemsExperts/o11-flow-kit';
 const MAX_LINK_LENGTH = 7000;
@@ -270,10 +273,11 @@ function splitLines(text) {
 }
 
 /**
- * Splits a log into entries. An entry starts at a "### L-n" or "### G-n" heading outside a fenced block,
- * after the "## Entries" heading when there is one, and runs to the next "## " or "### " heading.
- * `openFence` is the line (from 1) of a code fence that is never closed, or null: everything after it is
- * inside the fence, so no entry there can be read.
+ * Splits a log into entries and review records. An entry starts at a "### L-n" or "### G-n" heading
+ * outside a fenced block, after the "## Entries" heading when there is one, and runs to the next
+ * "## " or "### " heading. A record is a "### R-n" heading in that same region; the heading ends the
+ * entry above it. `openFence` is the line (from 1) of a code fence that is never closed, or null:
+ * everything after it is inside the fence, so no entry or record there can be read.
  */
 function parseEntries(text) {
   const { lines, starts } = splitLines(text.replace(/^\uFEFF/, ''));
@@ -299,18 +303,28 @@ function parseEntries(text) {
   });
 
   const all = [];
+  const records = [];
   headings.forEach((start, k) => {
-    const m = /^### ([LG])-(\d+)(.*)$/.exec(lines[start].trimEnd());
-    if (start < entriesAt || !m || (m[3] !== '' && !m[3].startsWith(SEP))) return;
+    if (start < entriesAt) return;
+    const line = lines[start].trimEnd();
+    const entryMatch = /^### ([LG])-(\d+)(.*)$/.exec(line);
+    const recordMatch = /^### R-(\d+)(.*)$/.exec(line);
+    const entryRest = entryMatch ? entryMatch[3] : null;
+    const recordRest = recordMatch ? recordMatch[2] : null;
+    const entryOk = entryMatch && (entryRest === '' || entryRest.startsWith(SEP));
+    const recordOk = recordMatch && (recordRest === '' || recordRest.startsWith(SEP));
+    if (!entryOk && !recordOk) return;
     let end = headings[k + 1] ?? lines.length;
     while (end > start + 1 && lines[end - 1].trim() === '') end -= 1;
-    all.push(makeEntry(lines, fenced, start, end, m));
+    if (entryOk) all.push(makeEntry(lines, fenced, start, end, entryMatch));
+    else records.push(makeRecord(lines, fenced, start, end, recordMatch));
   });
   return {
     lines,
     starts,
     entries: all.filter((e) => !e.placeholder),
     placeholders: all.filter((e) => e.placeholder),
+    records,
     openFence: fence ? fence.line : null,
   };
 }
@@ -343,9 +357,39 @@ function makeEntry(lines, fenced, start, end, [, kind, digits, rest]) {
     area: area ?? '',
     title: title ?? '',
     fields,
+    supersedes: (fields.supersedes ?? '').split(',').map((token) => token.trim()).filter(Boolean),
     start,
     end,
     placeholder: kind === 'L' && date === PLACEHOLDER_DATE && EXAMPLE_FIELDS.every((name) => !fields[name]),
+    raw: lines.slice(start, end).join('\n'),
+  };
+}
+
+function makeRecord(lines, fenced, start, end, [, digits, rest]) {
+  const segments = rest === '' ? [] : rest.slice(SEP.length).split(SEP);
+  const [date = '', target = '', recordKind = '', ...valueParts] = segments;
+  const fields = {};
+  const entryFieldLines = [];
+  for (let i = start + 1; i < end; i += 1) {
+    const f = fenced[i] ? null : /^- \*\*([^*:]+):\*\*\s*(.*)$/.exec(lines[i]);
+    if (!f) continue;
+    const name = f[1].trim().toLowerCase();
+    if (!(name in fields)) fields[name] = f[2].trim();
+    if (ENTRY_LINE_FIELDS.has(name)) entryFieldLines.push(lines[i]);
+  }
+  return {
+    kind: 'R',
+    num: Number(digits),
+    id: `R-${digits}`,
+    date,
+    target,
+    recordKind,
+    value: valueParts.join(SEP),
+    fields,
+    entryFieldLines,
+    malformed: segments.length < 4,
+    start,
+    end,
     raw: lines.slice(start, end).join('\n'),
   };
 }
@@ -356,9 +400,27 @@ function statusOf(skill = '') {
   return hit ? hit[0] : 'unclassified';
 }
 
+/** The message `add` gives for a bad Skill value, or null when `add` would accept it. An empty value is the required-field error, not this one. */
+function skillProblem(skill) {
+  const text = (skill ?? '').trim();
+  if (!text) return null;
+  const status = statusOf(text);
+  if (status === 'unclassified') return `skill must start with one of: ${STATUS_LIST}.`;
+  if (status === 'covered' && !/^covered\s*\([^)]*\S[^)]*\)/i.test(text)) {
+    return 'skill "covered" must name the section in parentheses, for example "covered (SKILL.md section 3)".';
+  }
+  return null;
+}
+
 const scopeOf = (entry) => {
   const scope = (entry.fields.scope ?? '').toLowerCase();
   return scope === 'generic' || scope === 'project' ? scope : null;
+};
+
+// The state's scope: the first word, when it is generic or project. check still wants the whole line to be exactly one of the two.
+const statedScope = (entry) => {
+  const match = /^(generic|project)\b/i.exec(entry.fields.scope ?? '');
+  return match ? match[1].toLowerCase() : null;
 };
 
 const isDate = (s) => {
@@ -426,6 +488,7 @@ const flatten = (value) => value.replace(/\s+/g, ' ').trim();
 // A middle dot standing alone (the value is already flat) reads as the separator, also at either end of the value.
 const noSeparator = (value) => value.split(' ').map((word) => (word === '·' ? '-' : word)).join(' ');
 const pad = (n, width = 3) => String(n).padStart(width, '0');
+const canonicalId = (num) => `L-${pad(num)}`;
 
 function today() {
   const d = new Date();
@@ -482,12 +545,8 @@ function normalizeLesson(raw, label, full) {
   if (!full) return { errors, lesson };
 
   lesson.skill = text('skill', { required: true });
-  const status = statusOf(lesson.skill);
-  if (lesson.skill && status === 'unclassified') {
-    fail(`skill must start with one of: ${STATUS_LIST}.`);
-  } else if (status === 'covered' && !/^covered\s*\([^)]*\S[^)]*\)/i.test(lesson.skill)) {
-    fail('skill "covered" must name the section in parentheses, for example "covered (SKILL.md section 3)".');
-  }
+  const problem = skillProblem(lesson.skill);
+  if (problem) fail(problem);
   lesson.date = text('date', { fallback: today() });
   if (!isDate(lesson.date)) fail('date must be a real day written YYYY-MM-DD.');
   lesson.phase = noSeparator(text('phase'));
@@ -651,9 +710,107 @@ function withLock(logFile, work) {
   }
 }
 
+// ---------------------------------------------------------------- records and the state of an entry
+
+function namesEntry(record, num) {
+  const id = parseId(record.target ?? '');
+  return Boolean(id && id.kind === 'L' && id.num === num);
+}
+
+/** Why a record changes nothing, or null when its target, kind and value are valid. A bad R id or date is not a reason. */
+function recordIssue(record, parsed) {
+  if (record.malformed) return 'the heading is malformed; it needs a date, a target, a kind and a value.';
+  const id = parseId(record.target ?? '');
+  if (!id || id.kind !== 'L') return `the target "${record.target}" is not an L id.`;
+  const found = parsed.entries.filter((e) => e.kind === 'L' && e.num === id.num);
+  if (found.length === 0) return `the target ${canonicalId(id.num)} is missing from the log.`;
+  if (!found.some((e) => e.start < record.start)) return `the target ${canonicalId(id.num)} is written after this record.`;
+  const kind = record.recordKind.trim().toLowerCase();
+  if (kind !== 'skill' && kind !== 'scope' && kind !== 'share') return `the kind "${record.recordKind}" is unknown.`;
+  const value = record.value.trim();
+  if (kind === 'scope' && value.toLowerCase() !== 'generic' && value.toLowerCase() !== 'project') {
+    return `the value "${record.value}" is unknown for scope.`;
+  }
+  if (kind === 'share' && !SHARE_VALUES.includes(value.toLowerCase())) return `the value "${record.value}" is unknown for share.`;
+  if (kind === 'skill' && skillProblem(value)) return `the value "${record.value}" is unknown for skill.`;
+  return null;
+}
+
+/** Why one Supersedes token changes nothing, or null when it names an earlier L entry. */
+function supersedeProblem(token, entry, entries) {
+  const id = parseId(token);
+  if (!id || id.kind !== 'L') return `Supersedes "${token}" is not an L id.`;
+  if (id.num === entry.num) return `Supersedes names ${canonicalId(id.num)}, which is this entry.`;
+  const found = entries.filter((e) => e.kind === 'L' && e.num === id.num);
+  if (found.length === 0) return `Supersedes names ${canonicalId(id.num)}, which is missing from the log.`;
+  if (!found.some((e) => e.start < entry.start)) return `Supersedes names ${canonicalId(id.num)}, which is written after this entry.`;
+  return null;
+}
+
+const isPendingState = (state) => PENDING.has(state.status) && !state.supersededBy;
+
+/**
+ * One state per L entry number. Share with no record of its own is inherited; a closed answer
+ * (declined, then submitted, then prepared, then later) wins, including through a chain.
+ */
+function entryStates(parsed) {
+  const entries = parsed.entries.filter((e) => e.kind === 'L');
+  const states = new Map();
+  for (const entry of entries) {
+    if (states.has(entry.num)) continue;
+    const mine = parsed.records.filter((r) => recordIssue(r, parsed) === null && namesEntry(r, entry.num));
+    const last = (kind) => {
+      const found = mine.filter((r) => r.recordKind.trim().toLowerCase() === kind);
+      return found.length ? found[found.length - 1] : null;
+    };
+    const skill = last('skill');
+    const scope = last('scope');
+    const share = last('share');
+    const supersedes = [];
+    const seenTarget = new Set();
+    for (const token of entry.supersedes) {
+      if (supersedeProblem(token, entry, entries)) continue;
+      const canon = canonicalId(parseId(token).num);
+      if (seenTarget.has(canon)) continue;
+      seenTarget.add(canon);
+      supersedes.push(canon);
+    }
+    states.set(entry.num, {
+      status: skill ? statusOf(skill.value) : statusOf(entry.fields.skill),
+      scope: scope ? scope.value.trim().toLowerCase() : statedScope(entry),
+      supersededBy: null,
+      share: share ? share.value.trim().toLowerCase() : null,
+      supersedes,
+    });
+  }
+
+  for (const entry of entries) {
+    for (const token of entry.supersedes) {
+      if (supersedeProblem(token, entry, entries)) continue;
+      const target = states.get(parseId(token).num);
+      if (target && target.supersededBy === null) target.supersededBy = canonicalId(entry.num);
+    }
+  }
+
+  const seen = new Set();
+  for (const entry of entries) {
+    if (seen.has(entry.num)) continue;
+    seen.add(entry.num);
+    const state = states.get(entry.num);
+    if (state.share) continue;
+    const inherited = [];
+    for (const canon of state.supersedes) {
+      const other = states.get(parseId(canon).num);
+      if (other?.share) inherited.push(other.share);
+    }
+    state.share = SHARE_VALUES.find((name) => inherited.includes(name)) ?? null;
+  }
+  return states;
+}
+
 // ---------------------------------------------------------------- commands
 
-function toRow(entry) {
+function toRow(entry, state) {
   const generic = entry.kind === 'G';
   return {
     id: entry.id,
@@ -662,8 +819,10 @@ function toRow(entry) {
     phase: entry.phase,
     area: entry.area,
     title: entry.title,
-    status: generic ? null : statusOf(entry.fields.skill),
-    scope: generic ? 'generic' : scopeOf(entry),
+    status: generic ? null : state.status,
+    scope: generic ? 'generic' : state.scope,
+    share: generic ? null : state.share,
+    supersedes: generic ? [] : state.supersedes,
     fields: entry.fields,
   };
 }
@@ -676,14 +835,17 @@ function cmdPending({ opts, args }) {
   const wanted = (e) => !areas || areas.includes(e.area.toLowerCase());
 
   const sections = [];
+  let states = new Map();
   if (!opts['project-only']) {
     sections.push({ title: 'Generic lessons', entries: loadGeneric(opts).filter(wanted).sort(byNumber) });
   }
   if (!opts['generic-only']) {
     const log = openLog(opts);
     if (log) {
-      const entries = readEntries(log).entries
-        .filter((e) => e.kind === 'L' && PENDING.has(statusOf(e.fields.skill)) && wanted(e))
+      const parsed = readEntries(log);
+      states = entryStates(parsed);
+      const entries = parsed.entries
+        .filter((e) => e.kind === 'L' && isPendingState(states.get(e.num)) && wanted(e))
         .sort(byNumber);
       sections.push({ title: 'Project lessons to read', entries });
     } else {
@@ -692,7 +854,8 @@ function cmdPending({ opts, args }) {
   }
 
   if (opts.json) {
-    out(`${JSON.stringify(sections.flatMap((s) => s.entries.map(toRow)), null, 2)}\n`);
+    const rows = sections.flatMap((s) => s.entries.map((e) => toRow(e, e.kind === 'L' ? states.get(e.num) : null)));
+    out(`${JSON.stringify(rows, null, 2)}\n`);
     return 0;
   }
   const lines = [];
@@ -713,7 +876,9 @@ function cmdShow({ opts, args }) {
   const wanted = args.map((arg) => ({ arg, id: parseId(arg) }));
   const generic = wanted.some((w) => w.id?.kind === 'G') ? loadGeneric(opts) : [];
   const log = openLog(opts);
-  const project = log ? readEntries(log).entries.filter((e) => e.kind === 'L') : [];
+  const parsed = log ? readEntries(log) : null;
+  const project = parsed ? parsed.entries.filter((e) => e.kind === 'L') : [];
+  const states = parsed ? entryStates(parsed) : new Map();
   if (!log && !wanted.some((w) => w.id?.kind === 'L')) err(`note: ${noLogMessage(opts)} Only generic lessons can be shown.`);
 
   const printed = [];
@@ -721,7 +886,10 @@ function cmdShow({ opts, args }) {
   for (const { arg, id } of wanted) {
     const entry = id && (id.kind === 'G' ? generic : project).find((e) => e.num === id.num);
     if (entry) {
-      printed.push(entry.raw);
+      const records = id.kind === 'L' ? parsed.records.filter((r) => namesEntry(r, entry.num)) : [];
+      printed.push([entry.raw, ...records.map((r) => r.raw)].join('\n'));
+      const newer = id.kind === 'L' ? states.get(entry.num)?.supersededBy : null;
+      if (newer) err(`${entry.id} is superseded by ${newer}.`);
     } else if (id?.kind === 'L' && !log) {
       err(noLogMessage(opts));
       code = 2;
@@ -787,7 +955,8 @@ async function cmdAdd({ opts, args }) {
 function cmdCheck({ opts, args }) {
   if (args.length) throw usageError(`check takes no argument, got "${args[0]}".`);
   const { text } = requireLog(opts);
-  const { entries: all, placeholders, openFence } = parseEntries(text);
+  const parsed = parseEntries(text);
+  const { entries: all, placeholders, openFence, records } = parsed;
   const entries = all.filter((e) => e.kind === 'L');
 
   const problems = [];
@@ -828,6 +997,26 @@ function cmdCheck({ opts, args }) {
       if (!f[name]) report(entry, 'warning', `${name[0].toUpperCase()}${name.slice(1)} is missing.`);
     }
     if (!isDate(entry.date)) report(entry, 'warning', `the date in the heading, "${entry.date}", is not a real day written YYYY-MM-DD.`);
+    for (const token of entry.supersedes) {
+      const problem = supersedeProblem(token, entry, entries);
+      if (problem) report(entry, 'error', problem);
+    }
+  });
+
+  const seenR = new Map();
+  records.forEach((record, i) => {
+    if (seenR.has(record.num)) report(record, 'error', `duplicate id, already used at line ${seenR.get(record.num)}.`);
+    else seenR.set(record.num, record.start + 1);
+    if (i > 0 && record.num < records[i - 1].num) report(record, 'error', `ids must increase, but ${record.id} follows ${records[i - 1].id}.`);
+    const issue = recordIssue(record, parsed);
+    if (issue) report(record, 'error', issue);
+    if (record.entryFieldLines.length) {
+      report(record, 'error', 'field lines of an entry were left under this record, so it was written inside an entry.');
+    }
+    // A missing date on a well-formed record, or any date that is not a real day, is a warning. It does not cancel the record.
+    if ((!record.malformed || record.date) && !isDate(record.date)) {
+      report(record, 'warning', `the date in the heading, "${record.date}", is not a real day written YYYY-MM-DD.`);
+    }
   });
 
   out(`${[`${entries.length} entries, ${errors} errors, ${warnings} warnings`, ...problems].join('\n')}\n`);
