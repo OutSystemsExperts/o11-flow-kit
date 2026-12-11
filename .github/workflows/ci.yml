@@ -31,7 +31,7 @@ jobs:
 
       # The files are named: a directory argument does not behave the same on every Node version.
       - name: Tests
-        run: node --test tests/lessons.test.mjs tests/docs.test.mjs tests/shipped.test.mjs tests/origin.test.mjs
+        run: node --test tests/hook.test.mjs tests/lessons.test.mjs tests/docs.test.mjs tests/shipped.test.mjs tests/origin.test.mjs
 
       # The pitfalls skill as a project has it: copied under .claude/skills/ and run from the project
       # root, with the log made from the template that the setup skill installs. The script must find
