@@ -1818,6 +1818,12 @@ describe('share', () => {
   const proj = (extra = []) => project({ log: logOf(shareable, entry({ id: 'L-008', scope: 'project' }), entry({ id: 'L-009', scope: null }), ...extra) });
   const query = (url) => new URL(url).searchParams;
   const BODY = (a, s, c, r) => ['## Area', '', a, '', '## Symptom', '', s, '', '## Cause', '', c, '', '## Resolution', '', r, '', "Shared from a project lessons log, with the user's consent."].join('\n');
+  const CRITERION = 'generic if another team could hit it with nothing of this project named (state the condition, such as the Service Studio version); project otherwise.';
+  const day = () => {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  };
 
   test('by id: prints the title, the body and the link', () => {
     const r = run(proj(), ['share', 'L-007']);
@@ -1865,11 +1871,30 @@ describe('share', () => {
     assert.equal(body.split('\n').pop(), "Shared from a project lessons log, with the user's consent.");
   });
 
-  test('share sends nothing and writes nothing: the log is the same and there is no lock', () => {
+  test('by id: a generic entry is prepared and one record "share · prepared" is appended', () => {
     const p = proj();
     const before = read(p.logPath);
-    run(p, ['share', 'L-007']);
-    assert.equal(read(p.logPath), before);
+    const r = run(p, ['share', 'L-007']);
+    assert.equal(r.status, 0, r.stderr);
+    const body = BODY('charts', 'Two series drew one line', 'They shared a name', 'Name every series');
+    const url = r.stdout.trimEnd().split('\n').pop();
+    assert.equal(r.stdout, `Lesson: charts · A series needs a name\n\n${body}\n\n${url}\n`);
+    assert.match(r.stderr, /mark L-007 --share submitted/);
+    assert.equal(read(p.logPath), `${before}\n### R-001 · ${day()} · L-007 · share · prepared\n`);
+    const again = run(p, ['share', 'L-007']);
+    assert.equal(again.status, 0, again.stderr);
+    assert.equal(read(p.logPath), `${before}\n### R-001 · ${day()} · L-007 · share · prepared\n`);
+  });
+
+  test('share sends nothing: it writes exactly one record, takes and releases the lock', () => {
+    const p = proj();
+    const before = read(p.logPath);
+    const r = run(p, ['share', 'L-007']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^Lesson: charts · A series needs a name\n/);
+    assert.match(r.stdout, /https:\/\/github.com\/OutSystemsExperts\/o11-flow-kit\/issues\/new\?/);
+    assert.equal(read(p.logPath), `${before}\n### R-001 · ${day()} · L-007 · share · prepared\n`);
+    assert.equal((read(p.logPath).match(/share · prepared/g) ?? []).length, 1);
     assert.equal(fs.existsSync(p.lock), false);
   });
 
@@ -1889,27 +1914,69 @@ describe('share', () => {
     }
   });
 
-  test('a Scope line that begins with generic but has more text is shared with the note', () => {
-    const r = run(project({ log: logOf(entry({ id: 'L-001', scope: 'generic (any project)' })) }), ['share', 'L-001']);
-    assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stderr, /scope/i);
+  test('a project entry is refused with the criterion and the way to share a generalised version', () => {
+    const cases = [
+      { name: 'field', log: logOf(entry({ id: 'L-008', scope: 'project' })), id: 'L-008' },
+      { name: 'line', log: logOf(entry({ id: 'L-001', scope: 'project only (our approval rule)' })), id: 'L-001' },
+      {
+        name: 'record',
+        log: logOf(
+          entry({ id: 'L-001', scope: 'generic' }),
+          record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'project' }),
+        ),
+        id: 'L-001',
+      },
+    ];
+    for (const c of cases) {
+      const p = project({ log: c.log });
+      const r = run(p, ['share', c.id]);
+      assert.equal(r.status, 1, `${c.name}: ${r.stderr}`);
+      assert.equal(r.stdout, '', c.name);
+      assert.match(r.stderr, /--file/, c.name);
+      assert.match(r.stderr, /"scope": "generic"/, c.name);
+      assert.doesNotMatch(r.stderr, /mark/, `${c.name}: ${r.stderr}`);
+      assert.ok(r.stderr.includes(CRITERION), `${c.name}: ${r.stderr}`);
+      assert.equal(read(p.logPath), c.log, c.name);
+    }
   });
 
-  test('an entry without Scope is accepted, with a note on stderr', () => {
-    const r = run(proj(), ['share', 'L-009']);
+  test('a Scope line that begins with generic but has more text is shared, with no note', () => {
+    const p = project({ log: logOf(entry({ id: 'L-001', scope: 'generic (any project)' })) });
+    const r = run(p, ['share', 'L-001']);
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stderr, /scope/i);
-    assert.match(r.stdout, /^Lesson: ui · Title of L-009\n/);
+    assert.match(r.stdout, /^Lesson: ui · Title of L-001\n/);
+    assert.doesNotMatch(r.stderr, /note/i);
+    assert.match(read(p.logPath), /share · prepared/);
+  });
+
+  test('an entry with no stated scope is refused and names both ways out', () => {
+    const p = proj();
+    const before = read(p.logPath);
+    const r = run(p, ['share', 'L-009']);
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /mark .*--scope/);
+    assert.match(r.stderr, /--file/);
+    assert.ok(r.stderr.includes(CRITERION), r.stderr);
+    assert.equal(read(p.logPath), before);
+    assert.equal(fs.existsSync(p.lock), false);
   });
 
   test('an entry with Scope generic gets no note about scope', () => {
     assert.doesNotMatch(run(proj(), ['share', 'L-007']).stderr, /scope/i);
   });
 
-  test('an old entry whose area is outside the 16 is shared with its own area', () => {
-    const p = project({ log: OLD_LOG });
-    const out = json(run(p, ['share', 'L-003', '--json']));
-    assert.equal(out.title, 'Lesson: reactive-ui · Edit · publish loop: the screen kept the old layout');
+  test('a legacy area is shared as its area, an unknown area is refused', () => {
+    const legacy = project({ log: logOf(entry({ id: 'L-001', area: 'reactive-ui', scope: 'generic', title: 'The screen kept the old layout' })) });
+    const out = json(run(legacy, ['share', 'L-001', '--json']));
+    assert.equal(out.title, 'Lesson: ui · The screen kept the old layout');
+
+    const unknownLog = logOf(entry({ id: 'L-001', area: 'frontend', scope: 'generic' }));
+    const unknown = project({ log: unknownLog });
+    const r = run(unknown, ['share', 'L-001']);
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.equal(read(unknown.logPath), unknownLog);
   });
 
   test('an unknown id exits 1', () => {
@@ -1931,10 +1998,39 @@ describe('share', () => {
     assert.equal(run(proj(), ['share']).status, 2);
   });
 
-  test('an id and --file together are a usage error', () => {
-    const p = proj();
-    fs.writeFileSync(path.join(p.root, 'l.json'), '{}');
-    assert.equal(run(p, ['share', 'L-007', '--file', 'l.json']).status, 2);
+  test("id and --file: the file's text for that entry", () => {
+    const fileLesson = {
+      area: 'ui', title: 'A generalised title', symptom: 'The list was cut off',
+      cause: 'A fixed height', resolution: 'Let it grow', scope: 'generic',
+    };
+    const before = logOf(entry({ id: 'L-008', scope: 'project', title: 'Our approval rule' }));
+    const p = project({ log: before });
+    fs.writeFileSync(path.join(p.root, 'lesson.json'), JSON.stringify(fileLesson));
+    const r = run(p, ['share', 'L-008', '--file', 'lesson.json']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^Lesson: ui · A generalised title\n/);
+    assert.doesNotMatch(r.stdout, /Our approval rule/);
+    assert.match(read(p.logPath), new RegExp(`### R-001 · ${day()} · L-008 · share · prepared\\n`));
+
+    const bare = project({ log: before });
+    const withoutScope = { ...fileLesson };
+    delete withoutScope.scope;
+    fs.writeFileSync(path.join(bare.root, 'lesson.json'), JSON.stringify(withoutScope));
+    const refused = run(bare, ['share', 'L-008', '--file', 'lesson.json']);
+    assert.equal(refused.status, 1, refused.stderr);
+    assert.equal(refused.stdout, '');
+    assert.equal(read(bare.logPath), before);
+
+    const superseded = logOf(
+      entry({ id: 'L-001', scope: 'project' }),
+      withSupersedes(entry({ id: 'L-002', scope: 'generic' }), 'L-001'),
+    );
+    const gone = project({ log: superseded });
+    fs.writeFileSync(path.join(gone.root, 'lesson.json'), JSON.stringify(fileLesson));
+    const older = run(gone, ['share', 'L-001', '--file', 'lesson.json']);
+    assert.equal(older.status, 1, older.stderr);
+    assert.equal(older.stdout, '');
+    assert.equal(read(gone.logPath), superseded);
   });
 
   test('by id without a log exits 2 and points to the set-up skill', () => {
@@ -1943,8 +2039,109 @@ describe('share', () => {
     assert.match(r.stderr, /o11-flow-setup/);
   });
 
+  test('scope generic set by a record is enough', () => {
+    const before = logOf(
+      entry({ id: 'L-001', scope: 'project' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'scope', value: 'generic' }),
+    );
+    const p = project({ log: before });
+    const r = run(p, ['share', 'L-001']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^Lesson: ui · Title of L-001\n/);
+    assert.match(read(p.logPath), new RegExp(`### R-002 · ${day()} · L-001 · share · prepared\\n`));
+  });
+
+  test('a superseded entry is refused and the newer one named', () => {
+    const before = logOf(
+      entry({ id: 'L-001', scope: 'generic' }),
+      withSupersedes(entry({ id: 'L-002', scope: 'generic' }), 'L-001'),
+    );
+    const p = project({ log: before });
+    const r = run(p, ['share', 'L-001']);
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /L-002/);
+    assert.equal(read(p.logPath), before);
+  });
+
+  test('--file alone needs "scope": "generic"', () => {
+    const before = logOf(entry({ id: 'L-001', scope: 'project' }));
+    const general = {
+      area: 'ui', title: 'A list loses its scroll', symptom: 'The list was cut off',
+      cause: 'A fixed height', resolution: 'Let it grow',
+    };
+    const cases = [
+      { name: 'missing', scope: null, code: 1 },
+      { name: 'project', scope: 'project', code: 1 },
+      { name: 'generic', scope: 'generic', code: 0 },
+    ];
+    for (const c of cases) {
+      const p = project({ log: before });
+      const obj = { ...general };
+      if (c.scope) obj.scope = c.scope;
+      fs.writeFileSync(path.join(p.root, 'lesson.json'), JSON.stringify(obj));
+      const r = run(p, ['share', '--file', 'lesson.json']);
+      assert.equal(r.status, c.code, `${c.name}: ${r.stderr}`);
+      assert.equal(read(p.logPath), before, c.name);
+      assert.equal(fs.existsSync(p.lock), false, c.name);
+      if (c.code !== 0) assert.equal(r.stdout, '', c.name);
+      else assert.match(r.stdout, /^Lesson: ui · A list loses its scroll\n/);
+    }
+  });
+
+  test('the record that cannot be written leaves the text printed', () => {
+    const p = proj();
+    const before = read(p.logPath);
+    fs.writeFileSync(p.lock, 'someone else');
+    const r = run(p, ['share', 'L-007'], { env: { O11_LESSONS_LOCK_WAIT_MS: '200' } });
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^Lesson: charts · A series needs a name\n/);
+    assert.match(r.stdout, /https:\/\/github.com\//);
+    assert.match(r.stderr, /could not record/i);
+    assert.equal(read(p.logPath), before);
+    assert.equal(read(p.lock), 'someone else');
+  });
+
+  test('a share state inherited as prepared appends nothing', () => {
+    const before = logOf(
+      entry({ id: 'L-001', scope: 'generic' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'share', value: 'prepared' }),
+      withSupersedes(entry({ id: 'L-002', scope: 'generic', title: 'The correction' }), 'L-001'),
+    );
+    const p = project({ log: before });
+    const r = run(p, ['share', 'L-002']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /The correction/);
+    assert.equal(read(p.logPath), before);
+  });
+
+  test('two shares of the same entry at once append one record', async () => {
+    const p = proj();
+    const [a, b] = await Promise.all([
+      child(p, ['share', 'L-007']),
+      child(p, ['share', 'L-007']),
+    ]);
+    assert.equal(a.status, 0, a.stderr);
+    assert.equal(b.status, 0, b.stderr);
+    assert.equal((read(p.logPath).match(/share · prepared/g) ?? []).length, 1);
+    assert.equal(fs.existsSync(p.lock), false);
+  });
+
+  test("an entry already prepared, on a log that still holds the old template's example: the log's bytes do not change", () => {
+    const real = entry({ id: 'L-002', scope: 'generic' });
+    const prepared = record({ id: 'R-001', target: 'L-002', kind: 'share', value: 'prepared' });
+    const before = `${LEGACY_TEMPLATE}\n${real}\n\n${prepared}\n`;
+    const p = project({ log: before });
+    const r = run(p, ['share', 'L-002']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^Lesson: ui · Title of L-002\n/);
+    assert.equal(read(p.logPath), before);
+    assert.match(read(p.logPath), /Delete this example/);
+    assert.match(read(p.logPath), /YYYY-MM-DD/);
+  });
+
   describe('from a file', () => {
-    const general = { area: 'ui', title: 'A list loses its scroll', symptom: 'The list was cut off', cause: 'A fixed height', resolution: 'Let it grow' };
+    const general = { area: 'ui', title: 'A list loses its scroll', symptom: 'The list was cut off', cause: 'A fixed height', resolution: 'Let it grow', scope: 'generic' };
     const withFile = (obj, args = [], p = project()) => {
       fs.writeFileSync(path.join(p.root, 'lesson.json'), typeof obj === 'string' ? obj : JSON.stringify(obj));
       return run(p, ['share', '--file', 'lesson.json', ...args]);
@@ -2023,7 +2220,7 @@ describe('share', () => {
     const HOME = join('/', '', 'Users', 'someone', 'project', 'file.cs');
     const HOME_B = join('/', '', 'Users', 'x', 'y');
     const HOME_C = join('/', '', 'Users', 'someone', 'work', 'file');
-    const base = { area: 'ui', title: 'A title', symptom: 'A symptom', cause: 'A cause', resolution: 'A resolution' };
+    const base = { area: 'ui', title: 'A title', symptom: 'A symptom', cause: 'A cause', resolution: 'A resolution', scope: 'generic' };
     const refuses = [
       ['symptom', `See ${SITE} for the log`, 'URL'],
       ['cause', 'Call ftp://host/file', 'URL'],

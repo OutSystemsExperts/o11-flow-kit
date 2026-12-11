@@ -20,10 +20,11 @@
 //       changed. --dry-run prints what would be appended and writes nothing.
 //   check [--strict]
 //       Validate the project log. Exit 1 on an error, or on a warning too with --strict.
-//   share <L-id> [--repo <owner/name>] [--json]
+//   share <L-id> [--file <lesson.json>] [--repo <owner/name>] [--json]
 //   share --file <lesson.json> [--repo <owner/name>] [--json]
 //       Prepare a generic lesson for the kit maintainers. It sends nothing: it prints the text
 //       and a link that opens a prefilled GitHub issue, which the user reads and submits.
+//       Sharing by id records prepared. The file must state "scope": "generic".
 //       Only area, title, symptom, cause and resolution are shared, and the text must not
 //       hold a URL or host name, an e-mail address, an @mention, an IPv4 address, an absolute
 //       or home path, a GUID, a token or a long hexadecimal string: write a generalised version
@@ -109,6 +110,7 @@ const STATUS_PREFIXES = [
 const PENDING = new Set(['partial', 'none', 'unclassified']);
 const STATUS_LIST = 'covered (section), partial, missing from the official skill (section), '
   + 'new in the skill (section) (or new in our skill), not in any skill yet';
+const SCOPE_SHORT = 'generic if another team could hit it with nothing of this project named (state the condition, such as the Service Studio version); project otherwise.';
 const SCOPE_CRITERION = 'generic: the lesson would hold in any OutSystems 11 project built through the Service Studio MCP, '
   + 'or in any such project under a condition you can state without naming anything of this project (a Service Studio or platform version, cloud or on-premises, a proxy, a quota). Write the condition in the lesson. '
   + 'project: it only makes sense here: this project\'s business rules, data, people, the names of its applications and modules, or a quirk of its own infrastructure that cannot be described without naming it. '
@@ -1276,43 +1278,79 @@ function cmdCheck({ opts, args }) {
   return errors > 0 || (opts.strict && warnings > 0) ? 1 : 0;
 }
 
-function sharedLesson(opts, args) {
-  if (opts.file) {
-    if (args.length) throw usageError('Give a lesson id or --file, not both.');
-    const parsed = parseJson(decodeInput(readBuffer(opts.file), opts.file), opts.file);
-    const list = Array.isArray(parsed) ? parsed : [parsed];
-    if (list.length !== 1) throw new CliError(`${opts.file} must hold exactly one lesson.`);
-    const { errors, lesson } = normalizeLesson(list[0], 'lesson', false);
-    if (errors.length) throw new CliError(`${errors.join('\n')}\nNothing was prepared. Fix ${opts.file} and run share again.`);
-    if (lesson.scope === 'project') throw new CliError('This lesson has the scope "project": only generic lessons are shared with the kit.');
-    return lesson;
+/** The file's one lesson, which must state "scope": "generic". Field errors are reported first. */
+function lessonFromFile(opts) {
+  const parsed = parseJson(decodeInput(readBuffer(opts.file), opts.file), opts.file);
+  const list = Array.isArray(parsed) ? parsed : [parsed];
+  if (list.length !== 1) throw new CliError(`${opts.file} must hold exactly one lesson.`);
+  const { errors, lesson } = normalizeLesson(list[0], 'lesson', false);
+  if (errors.length) throw new CliError(`${errors.join('\n')}\nNothing was prepared. Fix ${opts.file} and run share again.`);
+  if (lesson.scope !== 'generic') {
+    const stated = lesson.scope === 'project'
+      ? 'This lesson has the scope "project": only a text stated generic is shared.'
+      : 'The file does not state "scope": "generic".';
+    throw new CliError(`${stated} The file must state "scope": "generic". ${SCOPE_SHORT}`);
   }
+  return lesson;
+}
 
+function projectShareRefusal(id) {
+  return `${id} has the scope "project": only a text stated generic is shared. ${SCOPE_SHORT} `
+    + 'To share a generalised version, pass it with --file and state "scope": "generic".';
+}
+
+function unstatedShareRefusal(id) {
+  return `${id} has no stated scope. ${SCOPE_SHORT} `
+    + `State it with mark ${id} --scope after applying the criterion, or pass a generalised version with --file and state "scope": "generic".`;
+}
+
+/**
+ * The lesson to prepare, after every check that can refuse. `entry` is null when no id was given,
+ * so nothing is recorded. `rawArea` is an area that is not one of the 16, kept for the guard to see.
+ */
+function sharedLesson(opts, args) {
+  if (opts.file && args.length === 0) return { lesson: lessonFromFile(opts), entry: null, log: null, rawArea: null };
   if (args.length !== 1) throw usageError('share needs one L-id, or --file <lesson.json>.');
   const id = parseId(args[0]);
   if (!id || id.kind !== 'L') throw usageError(`"${args[0]}" is not a project lesson id; share takes an L-id such as L-007.`);
   const log = requireLog(opts);
-  const entry = readEntries(log).entries.find((e) => e.kind === 'L' && e.num === id.num);
-  if (!entry) throw new CliError(`No lesson with the id "${args[0]}" in ${log.file}.`);
-
-  // A Scope line that begins with "project" is a project lesson, whatever else it says.
-  const scope = scopeOf(entry);
-  if (scope === 'project' || /^project\b/i.test(entry.fields.scope ?? '')) {
-    throw new CliError(`${entry.id} has the scope "project": only generic lessons are shared with the kit.`);
+  const parsed = parseEntries(log.text);
+  if (parsed.openFence !== null) {
+    throw new CliError(`The log has a code fence that opens at line ${parsed.openFence} and is never closed, so the entries after it are `
+      + 'not read by this script, and a new entry would be hidden as well. Close the fence with a line of three backticks, '
+      + 'and run the command again. Nothing was written.');
   }
-  if (!scope) err(`note: ${entry.id} has no valid Scope line. Share it only if it would hold in any OutSystems 11 project built through the MCP.`);
+  const entry = parsed.entries.find((e) => e.kind === 'L' && e.num === id.num);
+  if (!entry) throw new CliError(`No lesson with the id "${args[0]}" in ${log.file}.`);
+  const state = entryStates(parsed).get(entry.num);
+  const canon = canonicalId(entry.num);
+  if (state?.supersededBy) throw new CliError(`${canon} is superseded by ${state.supersededBy}.`);
+  if (opts.file) return { lesson: lessonFromFile(opts), entry, log, rawArea: null };
+
+  if (state?.scope === 'project') throw new CliError(projectShareRefusal(canon));
+  if (state?.scope !== 'generic') throw new CliError(unstatedShareRefusal(canon));
+  const area = canonicalArea(entry.area);
+  const known = AREAS.includes(area);
   const lesson = {
-    area: entry.area,
+    area: known ? area : entry.area,
     title: entry.title,
     symptom: entry.fields.symptom ?? '',
     cause: entry.fields.cause ?? '',
     resolution: entry.fields.resolution ?? '',
   };
-  const missing = SHARED_FIELDS.filter((n) => !lesson[n]);
+  const missing = SHARED_FIELDS.filter((name) => !lesson[name]);
   if (missing.length) {
-    throw new CliError(`${entry.id} has no ${missing.join(', ')}. Complete the entry with add, or write the lesson in a file and pass it with --file.`);
+    throw new CliError(`${canon} has no ${missing.join(', ')}. Complete the entry with add, or write the lesson in a file and pass it with --file.`);
   }
-  return lesson;
+  return { lesson, entry, log, rawArea: known ? null : entry.area };
+}
+
+/** A failure of the locked append that still leaves the prepared text printed, or null for any other error. */
+function shareRecordProblem(error) {
+  if (!(error instanceof CliError)) return null;
+  const message = error.message.replace(/\s+/g, ' ').trim();
+  if (/holds the lock/i.test(message) || /Could not write/.test(message) || /is superseded by/.test(message)) return message;
+  return null;
 }
 
 /** What a text holds that must not be shared, in the order of the text. A match inside another one is not reported twice. */
@@ -1332,7 +1370,8 @@ function guardHits(text) {
 function cmdShare({ opts, args }) {
   const repo = opts.repo || process.env.O11_FLOW_KIT_REPO || DEFAULT_REPO;
   if (!/^[\w.-]+\/[\w.-]+$/.test(repo)) throw usageError(`The repository "${repo}" must be written owner/name.`);
-  const lesson = sharedLesson(opts, args);
+  const prepared = sharedLesson(opts, args);
+  const { lesson } = prepared;
 
   const hits = SHARED_FIELDS.flatMap((field) => guardHits(lesson[field]).map(({ what, text }) => (
     `  ${field}: ${what} ("${text.length > 40 ? `${text.slice(0, 40)}...` : text}")`
@@ -1343,6 +1382,7 @@ function cmdShare({ opts, args }) {
       + 'Write a generalised version without them, save it as JSON with area, title, symptom, cause and resolution, '
       + 'and run: lessons.mjs share --file <lesson.json>');
   }
+  if (prepared.rawArea) throw new CliError(`area "${prepared.rawArea}" is not one of the 16 areas (${AREAS.join(', ')}).`);
 
   const title = `Lesson: ${lesson.area}${SEP}${lesson.title}`;
   const body = [
@@ -1361,6 +1401,22 @@ function cmdShare({ opts, args }) {
   }
 
   out(opts.json ? `${JSON.stringify({ repo, title, body, url }, null, 2)}\n` : `${title}\n\n${body}\n\n${url}\n`);
+  if (!prepared.entry) return 0;
+
+  const id = canonicalId(prepared.entry.num);
+  try {
+    appendUnderLock(prepared.log.file, (parsed) => {
+      if (entryStates(parsed).get(prepared.entry.num)?.share === 'prepared') return { blocks: [] };
+      return recordBlocks({
+        target: prepared.entry.num, kind: 'share', value: 'prepared', note: '', date: today(),
+      })(parsed);
+    });
+  } catch (e) {
+    const reason = shareRecordProblem(e);
+    if (!reason) throw e;
+    err(`note: could not record that ${id} was prepared (${reason}); record it with: ${scriptCommand(`mark ${id} --share prepared`, opts)}`);
+  }
+  err(`hint: when the user answers, record submitted, declined or later with: ${scriptCommand(`mark ${id} --share submitted`, opts)}`);
   return 0;
 }
 
