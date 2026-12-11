@@ -140,6 +140,28 @@ describe('the shipped lessons log template', () => {
   });
 });
 
+describe('the rules marker of the asset', () => {
+  test('the rules marker of the asset is the version the script expects', () => {
+    const agents = path.join(ROOT, 'skills', 'o11-flow-setup', 'assets', 'AGENTS.md');
+    const body = text(agents);
+    const marker = /<!--\s*o11-flow-kit rules:\s*(\d+)/.exec(body);
+    assert.ok(marker, 'the asset has a rules marker');
+    const version = Number(marker[1]);
+
+    const p = projectFromTemplate();
+    const file = path.join(p.root, 'AGENTS.md');
+    fs.writeFileSync(file, body);
+    const current = run(p.root, ['pending', '--project-only']);
+    assert.equal(current.status, 0, current.stderr);
+    assert.doesNotMatch(current.stderr, /rules.*o11-flow-setup/);
+
+    fs.writeFileSync(file, body.replace(/<!--\s*o11-flow-kit rules:\s*\d+/, (found) => found.replace(/\d+/, String(version - 1))));
+    const older = run(p.root, ['pending', '--project-only']);
+    assert.equal(older.status, 0, older.stderr);
+    assert.match(older.stderr, /rules.*o11-flow-setup/);
+  });
+});
+
 describe('the shipped generic lessons', () => {
   const entries = genericEntries();
   const { areas } = fromHelp();

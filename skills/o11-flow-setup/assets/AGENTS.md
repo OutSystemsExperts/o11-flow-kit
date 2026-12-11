@@ -1,4 +1,5 @@
 # Rules for building in OutSystems 11 through the Service Studio MCP
+<!-- o11-flow-kit rules: 2 -->
 
 Follow these seven rules in every session. Each one exists because skipping it cost real rounds.
 

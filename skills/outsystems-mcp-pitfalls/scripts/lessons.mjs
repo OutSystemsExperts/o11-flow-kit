@@ -4,10 +4,13 @@
 // Usage: node lessons.mjs <command> [options]
 //
 // Commands:
-//   pending [--area <area>[,<area>...]] [--full] [--json] [--project-only] [--generic-only]
+//   pending [--area <area>[,<area>...]] [--full] [--json] [--project-only] [--generic-only] [--shareable]
 //       What to read before planning: every generic lesson, and every project entry whose
 //       Skill status is partial, not in any skill yet, or unclassified. One line per lesson;
 //       --full prints whole entries, --json prints an array.
+//       --shareable lists the project lessons open for sharing (scope generic, still to read,
+//       not superseded, share empty or later or prepared), not the generic lessons. Each line
+//       shows the share state, "not asked" when none is recorded.
 //   show <id>...
 //       Print whole lessons, verbatim. Ids: L-NNN (project log) and G-NNN (generic lessons).
 //   add [--file <entries.json>] [--dry-run]
@@ -50,8 +53,10 @@
 //   cause       required ("unknown" if it was never established)
 //   resolution  required ("unresolved" if nothing worked yet)
 //   skill       required, starts with one of the statuses below
-//   scope       required: generic (holds in any OutSystems 11 project built through the MCP)
-//               or project (only makes sense in this project)
+//   scope       required: generic or project.
+//               generic: the lesson would hold in any OutSystems 11 project built through the Service Studio MCP, or in any such project under a condition you can state without naming anything of this project (a Service Studio or platform version, cloud or on-premises, a proxy, a quota). Write the condition in the lesson.
+//               project: it only makes sense here: this project's business rules, data, people, the names of its applications and modules, or a quirk of its own infrastructure that cannot be described without naming it.
+//               The test: could another team recognise when this bites, with nothing of this project named? Then it is generic.
 //   date        YYYY-MM-DD, default today
 //   phase       optional, written between the date and the area
 //   cost        default "not recorded"
@@ -64,9 +69,11 @@
 // Areas: session, edit-loop, merge-publish, dependencies, ui, charts, theme, model, logic,
 // tests, environment, quota, collaboration, security, planning, review.
 //
-// Skill statuses: covered (section) and missing from the official skill and new in the skill
-// (also written "new in our skill") need no reading; partial and not in any skill yet are
-// pending; anything else is unclassified and counts as pending. Free text may follow a status.
+// Skill statuses: covered (section), partial, missing from the official skill (section),
+// new in the skill (section) (also new in our skill), not in any skill yet.
+// covered (section), missing from the official skill (section) and new in the skill (section)
+// (also written "new in our skill") name the section and need no reading; partial and not in any
+// skill yet are pending; anything else is unclassified and counts as pending. Free text may follow a status.
 //
 // Exit codes: 0 ok, 1 validation failure or refusal, 2 usage error or file not found.
 
@@ -84,6 +91,12 @@ const AREAS = [
 ];
 const NEAR_MISSES = { testing: 'tests', 'reactive-ui': 'ui', 'data-model': 'model', access: 'security' };
 
+/** A legacy area name maps to its area; any other name is returned in lower case. */
+function canonicalArea(area) {
+  const name = String(area ?? '').trim().toLowerCase();
+  return Object.hasOwn(NEAR_MISSES, name) ? NEAR_MISSES[name] : name;
+}
+
 // The first prefix that starts the Skill value (case-insensitive) gives the status.
 const STATUS_PREFIXES = [
   ['covered', 'covered'],
@@ -94,8 +107,14 @@ const STATUS_PREFIXES = [
   ['none', 'not in any skill yet'],
 ];
 const PENDING = new Set(['partial', 'none', 'unclassified']);
-const STATUS_LIST = 'covered (section), partial, missing from the official skill, '
-  + 'new in the skill (or new in our skill), not in any skill yet';
+const STATUS_LIST = 'covered (section), partial, missing from the official skill (section), '
+  + 'new in the skill (section) (or new in our skill), not in any skill yet';
+const SCOPE_CRITERION = 'generic: the lesson would hold in any OutSystems 11 project built through the Service Studio MCP, '
+  + 'or in any such project under a condition you can state without naming anything of this project (a Service Studio or platform version, cloud or on-premises, a proxy, a quota). Write the condition in the lesson. '
+  + 'project: it only makes sense here: this project\'s business rules, data, people, the names of its applications and modules, or a quirk of its own infrastructure that cannot be described without naming it. '
+  + 'The test: could another team recognise when this bites, with nothing of this project named? Then it is generic.';
+const RULES_VERSION = 2;
+const RULES_MARKER = /<!--\s*o11-flow-kit rules:\s*(\d+)[^>]*-->/;
 
 // The example of the old template has YYYY-MM-DD as its date and nothing written in these fields. An entry
 // with the same date but something written is a real entry whose date was never filled in: it is kept.
@@ -147,7 +166,7 @@ const GUARDS = [
 // What each command accepts: option name -> takes a value.
 const COMMON_OPTIONS = { log: true, generic: true, help: false };
 const COMMANDS = {
-  pending: { options: { area: true, full: false, json: false, 'project-only': false, 'generic-only': false }, run: cmdPending },
+  pending: { options: { area: true, full: false, json: false, 'project-only': false, 'generic-only': false, shareable: false }, run: cmdPending },
   show: { options: {}, run: cmdShow },
   add: { options: { file: true, 'dry-run': false }, run: cmdAdd },
   mark: { options: { skill: true, scope: true, share: true, note: true, date: true, 'dry-run': false }, run: cmdMark },
@@ -410,6 +429,17 @@ function statusOf(skill = '') {
   return hit ? hit[0] : 'unclassified';
 }
 
+const HAS_SECTION = /\([^)]*\S[^)]*\)/;
+
+/** The status phrase when it is one of the two that need a section and names none, else null. */
+function bareSectionPhrase(skill) {
+  const text = (skill ?? '').trim();
+  if (!text || HAS_SECTION.test(text)) return null;
+  const hit = STATUS_PREFIXES.find(([, prefix]) => text.toLowerCase().startsWith(prefix));
+  if (!hit || (hit[0] !== 'missing' && hit[0] !== 'new')) return null;
+  return hit[1];
+}
+
 /** The message `add` gives for a bad Skill value, or null when `add` would accept it. An empty value is the required-field error, not this one. */
 function skillProblem(skill) {
   const text = (skill ?? '').trim();
@@ -418,6 +448,11 @@ function skillProblem(skill) {
   if (status === 'unclassified') return `skill must start with one of: ${STATUS_LIST}.`;
   if (status === 'covered' && !/^covered\s*\([^)]*\S[^)]*\)/i.test(text)) {
     return 'skill "covered" must name the section in parentheses, for example "covered (SKILL.md section 3)".';
+  }
+  const phrase = bareSectionPhrase(text);
+  if (phrase) {
+    return `skill must name the section in parentheses, for example "${phrase} (outsystems-mcp-pitfalls, section 3)". `
+      + 'A lesson no skill states yet is "not in any skill yet", and the gap in the official skill can go in the text after the status.';
   }
   return null;
 }
@@ -550,7 +585,7 @@ function normalizeLesson(raw, label, full) {
     fail(`area "${lesson.area}" is not one of the 16 areas (${AREAS.join(', ')}).${meant ? ` Did you mean "${meant}"?` : ''}`);
   }
   if (full && lesson.scope && lesson.scope !== 'generic' && lesson.scope !== 'project') {
-    fail('scope must be generic (holds in any OutSystems 11 project built through the MCP) or project (only this project).');
+    fail(`scope must be generic or project. ${SCOPE_CRITERION}`);
   }
   if (!full) return { errors, lesson };
 
@@ -886,43 +921,99 @@ function toRow(entry, state) {
   };
 }
 
+/** The names given to `--area`. An unknown name is exit 2, with no usage text. */
+function areaNames(value) {
+  const names = value.split(',').map((a) => a.trim().toLowerCase()).filter(Boolean);
+  if (names.length === 0) throw usageError('--area needs at least one area.');
+  for (const name of names) {
+    if (AREAS.includes(name) || Object.hasOwn(NEAR_MISSES, name)) continue;
+    throw new CliError(`area "${name}" is not one of the 16 areas (${AREAS.join(', ')}).`, 2);
+  }
+  return names;
+}
+
+function holdsKitRules(text) {
+  if (text.includes('Rules for building in OutSystems 11 through the Service Studio MCP')) return true;
+  const opens = (phrase) => text.split(/\r?\n/).some((line) => line.replace(/^\s*\d+\.\s+/, '').startsWith(phrase));
+  return opens('**Load the skills first.**') && opens('**Signatures first.**');
+}
+
+/** One note when the log was found by the search and AGENTS.md holds older kit rules, or none. */
+function noteRules(opts) {
+  if (opts.log) return;
+  const logFile = findLogPath(opts);
+  if (!logFile) return;
+  const projectRoot = path.dirname(path.dirname(path.dirname(logFile)));
+  const agents = path.join(projectRoot, 'AGENTS.md');
+  if (!fs.existsSync(agents)) return;
+  const rules = decode(readBuffer(agents));
+  if (!holdsKitRules(rules)) return;
+  const marker = RULES_MARKER.exec(rules);
+  if (marker && Number(marker[1]) >= RULES_VERSION) return;
+  err('note: AGENTS.md holds the kit\'s rules with an older rules marker than this script expects, or none. Run the o11-flow-setup skill to review them.');
+}
+
+const isShareable = (state) => Boolean(state)
+  && state.scope === 'generic'
+  && isPendingState(state)
+  && (state.share === null || state.share === 'later' || state.share === 'prepared');
+
 function cmdPending({ opts, args }) {
   if (args.length) throw usageError(`pending takes no argument, got "${args[0]}".`);
   if (opts['project-only'] && opts['generic-only']) throw usageError('--project-only and --generic-only exclude each other.');
-  const areas = opts.area ? opts.area.split(',').map((a) => a.trim().toLowerCase()).filter(Boolean) : null;
-  if (areas && areas.length === 0) throw usageError('--area needs at least one area.');
-  const wanted = (e) => !areas || areas.includes(e.area.toLowerCase());
+  if (opts.shareable && opts['generic-only']) throw usageError('--shareable and --generic-only exclude each other.');
+  const areas = opts.area === undefined ? null : areaNames(opts.area);
+  const wanted = (entry) => !areas || areas.some((name) => canonicalArea(entry.area) === canonicalArea(name));
+  noteRules(opts);
 
   const sections = [];
   let states = new Map();
-  if (!opts['project-only']) {
-    sections.push({ title: 'Generic lessons', entries: loadGeneric(opts).filter(wanted).sort(byNumber) });
-  }
-  if (!opts['generic-only']) {
+  if (opts.shareable) {
     const log = openLog(opts);
+    let entries = [];
     if (log) {
       const parsed = readEntries(log);
       states = entryStates(parsed);
-      const entries = parsed.entries
-        .filter((e) => e.kind === 'L' && isPendingState(states.get(e.num)) && wanted(e))
+      entries = parsed.entries
+        .filter((entry) => entry.kind === 'L' && isShareable(states.get(entry.num)) && wanted(entry))
         .sort(byNumber);
-      sections.push({ title: 'Project lessons to read', entries });
     } else {
-      err(`note: ${noLogMessage(opts)} Only the generic lessons are listed.`);
+      err(`note: ${noLogMessage(opts)}`);
+    }
+    sections.push({ title: 'Project lessons open for sharing', entries, shareable: true });
+  } else {
+    if (!opts['project-only']) {
+      sections.push({ title: 'Generic lessons', entries: loadGeneric(opts).filter(wanted).sort(byNumber) });
+    }
+    if (!opts['generic-only']) {
+      const log = openLog(opts);
+      if (log) {
+        const parsed = readEntries(log);
+        states = entryStates(parsed);
+        const entries = parsed.entries
+          .filter((entry) => entry.kind === 'L' && isPendingState(states.get(entry.num)) && wanted(entry))
+          .sort(byNumber);
+        sections.push({ title: 'Project lessons to read', entries });
+      } else {
+        err(`note: ${noLogMessage(opts)} Only the generic lessons are listed.`);
+      }
     }
   }
 
   if (opts.json) {
-    const rows = sections.flatMap((s) => s.entries.map((e) => toRow(e, e.kind === 'L' ? states.get(e.num) : null)));
+    const rows = sections.flatMap((section) => section.entries.map((entry) => toRow(entry, entry.kind === 'L' ? states.get(entry.num) : null)));
     out(`${JSON.stringify(rows, null, 2)}\n`);
     return 0;
   }
   const lines = [];
-  for (const { title, entries } of sections) {
+  for (const { title, entries, shareable } of sections) {
     lines.push(`${title} (${entries.length})`);
-    for (const e of entries) {
-      if (opts.full) lines.push('', e.raw);
-      else lines.push(`${e.id}${SEP}${e.area}${SEP}${e.title}`);
+    for (const entry of entries) {
+      if (opts.full && !shareable) lines.push('', entry.raw);
+      else if (shareable) {
+        const share = states.get(entry.num).share ?? 'not asked';
+        lines.push(`${entry.id}${SEP}${entry.area}${SEP}${entry.title}${SEP}share: ${share}`);
+      } else lines.push(`${entry.id}${SEP}${entry.area}${SEP}${entry.title}`);
     }
   }
   out(`${lines.join('\n')}\n`);
@@ -1150,6 +1241,8 @@ function cmdCheck({ opts, args }) {
     if (f.skill && statusOf(f.skill) === 'unclassified') {
       report(entry, 'warning', 'Skill does not start with a known status, so it counts as pending.');
     }
+    const bare = bareSectionPhrase(f.skill);
+    if (bare) report(entry, 'warning', `Skill "${bare}" names no section; if no skill states the lesson, it is "not in any skill yet".`);
     if (!f.scope) report(entry, 'warning', 'Scope is missing (generic or project).');
     else if (!scopeOf(entry)) report(entry, 'warning', `Scope "${f.scope}" is not generic or project.`);
     for (const name of ['cost', 'evidence', 'slide']) {

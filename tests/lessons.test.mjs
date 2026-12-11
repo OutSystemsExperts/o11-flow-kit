@@ -113,7 +113,7 @@ const LEGACY_TEMPLATE = fixture('legacy-template.md');
 describe('usage', () => {
   const commands = ['pending', 'show', 'add', 'check', 'share', 'mark', 'help'];
   const options = [
-    '--area', '--full', '--json', '--project-only', '--generic-only', '--file', '--dry-run',
+    '--area', '--full', '--json', '--project-only', '--generic-only', '--shareable', '--file', '--dry-run',
     '--strict', '--repo', '--log', '--generic',
     '--skill', '--scope', '--share', '--note', '--date',
   ];
@@ -465,8 +465,9 @@ describe('add: validation', () => {
 
   for (const skill of [
     'covered (SKILL.md section 3)', 'covered (references/reactive-ui.md) · official: missing', 'partial',
-    'partial: only the symptom', 'missing from the official skill', 'new in the skill',
-    'new in our skill', 'new in our skill (SKILL.md section 2)', 'not in any skill yet',
+    'partial: only the symptom', 'missing from the official skill (outsystems-mcp-pitfalls, section 3)',
+    'new in the skill (outsystems-mcp-pitfalls, section 3)',
+    'new in our skill (SKILL.md section 2)', 'not in any skill yet',
     'Not In Any Skill Yet', 'COVERED (section 1)',
   ]) {
     test(`skill "${skill}" is accepted and written as given`, () => {
@@ -500,6 +501,43 @@ describe('add: validation', () => {
     }
   });
 
+  test('add and mark refuse the two statuses without a section', () => {
+    const bare = [
+      'missing from the official skill',
+      'new in the skill',
+      'new in our skill',
+      'new in the skill: our own finding',
+    ];
+    const section = ' (outsystems-mcp-pitfalls, section 3)';
+    for (const skill of bare) {
+      const before = logOf(entry({ id: 'L-001' }));
+      const p = project({ log: before });
+      const added = add(p, lesson({ skill }));
+      assert.equal(added.status, 1, skill);
+      assert.match(added.stderr, /not in any skill yet/);
+      assert.match(added.stderr, /section/);
+      assert.equal(read(p.logPath), before, skill);
+      const marked = run(p, ['mark', 'L-001', '--skill', skill]);
+      assert.equal(marked.status, 1, skill);
+      assert.match(marked.stderr, /not in any skill yet/);
+      assert.match(marked.stderr, /section/);
+      assert.equal(read(p.logPath), before, skill);
+    }
+    for (const skill of bare) {
+      for (const value of [skill + section, (skill + section).toUpperCase()]) {
+        const p = project({ log: HEADER });
+        const added = add(p, lesson({ skill: value }));
+        assert.equal(added.status, 0, `${value}\n${added.stderr}`);
+        const marked = run(p, ['mark', 'L-001', '--skill', value]);
+        assert.equal(marked.status, 0, `${value}\n${marked.stderr}`);
+      }
+    }
+    const help = run(project(), ['help'], { generic: false }).stdout;
+    assert.ok(help.includes('missing from the official skill (section)'));
+    assert.ok(help.includes('new in the skill (section)'));
+    assert.ok(help.includes('not in any skill yet'));
+  });
+
   test('scope accepts generic and project in any case, and nothing else', () => {
     const p = project({ log: HEADER });
     assert.equal(add(p, lesson({ scope: 'Generic' })).status, 0);
@@ -509,6 +547,21 @@ describe('add: validation', () => {
     const r = add(p, lesson({ scope: 'global' }));
     assert.equal(r.status, 1);
     assert.match(r.stderr, /generic/);
+    const sentences = [
+      'generic: the lesson would hold in any OutSystems 11 project built through the Service Studio MCP, or in any such project under a condition you can state without naming anything of this project (a Service Studio or platform version, cloud or on-premises, a proxy, a quota). Write the condition in the lesson.',
+      "project: it only makes sense here: this project's business rules, data, people, the names of its applications and modules, or a quirk of its own infrastructure that cannot be described without naming it.",
+      'The test: could another team recognise when this bites, with nothing of this project named? Then it is generic.',
+    ];
+    const flat = (text) => text.replace(/\s+/g, ' ');
+    const help = run(p, ['help']).stdout;
+    const scopeAt = help.indexOf('\n  scope');
+    const dateAt = help.indexOf('\n  date', scopeAt + 1);
+    assert.ok(scopeAt !== -1 && dateAt > scopeAt, 'the scope field is followed by the date field');
+    const scopeHelp = flat(help.slice(scopeAt, dateAt));
+    for (const sentence of sentences) {
+      assert.ok(flat(r.stderr).includes(sentence), sentence);
+      assert.ok(scopeHelp.includes(sentence), sentence);
+    }
   });
 
   test('an unknown field is refused, so a typo is not lost silently', () => {
@@ -779,7 +832,12 @@ describe('add: the hint to share', () => {
     });
   }
 
-  for (const skill of ['covered (SKILL.md section 3)', 'missing from the official skill', 'new in the skill', 'new in our skill']) {
+  for (const skill of [
+    'covered (SKILL.md section 3)',
+    'missing from the official skill (outsystems-mcp-pitfalls, section 3)',
+    'new in the skill (outsystems-mcp-pitfalls, section 3)',
+    'new in our skill (SKILL.md section 2)',
+  ]) {
     test(`a generic lesson with skill "${skill}" gets no hint`, () => {
       const r = add(project({ log: HEADER }), lesson({ scope: 'generic', skill }));
       assert.equal(r.status, 0);
@@ -795,7 +853,7 @@ describe('add: the hint to share', () => {
 
   test('in a batch, only the entries that qualify get a hint, each with its own id', () => {
     const r = add(project({ log: HEADER }), [
-      lesson({ scope: 'generic' }), lesson({ scope: 'project' }), lesson({ scope: 'generic', skill: 'new in the skill' }), lesson({ scope: 'generic', skill: 'partial' }),
+      lesson({ scope: 'generic' }), lesson({ scope: 'project' }), lesson({ scope: 'generic', skill: 'new in the skill (outsystems-mcp-pitfalls, section 3)' }), lesson({ scope: 'generic', skill: 'partial' }),
     ]);
     assert.equal(r.stdout, 'L-001 L-002 L-003 L-004\n');
     assert.equal(hint(r, 'L-001').length, 1);
@@ -1261,9 +1319,9 @@ describe('pending', () => {
     assert.deepEqual(json(r).map((x) => x.id), ['G-001', 'G-003', 'L-002', 'L-009']);
   });
 
-  test('--area accepts an area outside the 16, since old logs use others', () => {
+  test('--area reactive-ui matches the legacy name and area ui', () => {
     const p = project({ log: OLD_LOG });
-    assert.deepEqual(json(run(p, ['pending', '--area', 'reactive-ui', '--json', '--project-only'])).map((r) => r.id), ['L-003']);
+    assert.deepEqual(json(run(p, ['pending', '--area', 'reactive-ui', '--json', '--project-only'])).map((r) => r.id), ['L-003', 'L-099']);
   });
 
   test('--area with no match prints empty sections and exits 0', () => {
@@ -1384,6 +1442,140 @@ describe('pending', () => {
     const rows = json(run(project({ log: HEADER, generic }), ['pending', '--json', '--generic-only']));
     assert.equal(rows.length, 1);
     assert.deepEqual(rows[0].fields, {});
+  });
+
+  test('--area with an unknown name exits 2 and lists the 16 areas', () => {
+    const p = proj();
+    const r = run(p, ['pending', '--area', 'frontend']);
+    assert.equal(r.status, 2);
+    assert.equal(r.stdout, '');
+    assert.match(r.stderr, /not one of the 16 areas/);
+    for (const a of AREAS) assert.ok(r.stderr.includes(a), `lists ${a}`);
+    assert.doesNotMatch(r.stderr, /Usage: node lessons\.mjs/);
+    const mixed = run(p, ['pending', '--area', 'ui,nope']);
+    assert.equal(mixed.status, 2);
+    assert.equal(mixed.stdout, '');
+    assert.doesNotMatch(mixed.stderr, /Usage: node lessons\.mjs/);
+  });
+
+  test('--area takes a legacy name and finds entries written with it or with its area', () => {
+    const log = logOf(
+      entry({ id: 'L-001', area: 'tests', skill: 'partial' }),
+      entry({ id: 'L-002', area: 'testing', skill: 'partial' }),
+      entry({ id: 'L-003', area: 'ui', skill: 'partial' }),
+      entry({ id: 'L-004', area: 'tests', skill: 'covered (section 1)' }),
+    );
+    const p = project({ log, generic: GENERIC_FIXTURE });
+    for (const name of ['testing', 'tests', 'TESTING']) {
+      assert.deepEqual(json(run(p, ['pending', '--area', name, '--json', '--project-only'])).map((r) => r.id), ['L-001', 'L-002'], name);
+    }
+    const reactive = json(run(proj(), ['pending', '--area', 'reactive-ui', '--json']));
+    assert.ok(reactive.some((r) => r.id === 'G-001'), 'generic lessons of area ui');
+    assert.ok(reactive.every((r) => r.area.toLowerCase() === 'ui' || r.area.toLowerCase() === 'reactive-ui'));
+    assert.deepEqual(reactive.map((r) => r.id), ['G-001', 'L-002', 'L-009']);
+  });
+
+  test('pending --shareable lists what is open for sharing and --area filters it', () => {
+    const log = logOf(
+      entry({ id: 'L-001', scope: 'generic', skill: 'not in any skill yet', area: 'ui', title: 'None' }),
+      entry({ id: 'L-002', scope: 'generic', skill: 'not in any skill yet', area: 'ui', title: 'Later' }),
+      record({ id: 'R-001', target: 'L-002', kind: 'share', value: 'later' }),
+      entry({ id: 'L-003', scope: 'generic', skill: 'not in any skill yet', area: 'ui', title: 'Prepared' }),
+      record({ id: 'R-002', target: 'L-003', kind: 'share', value: 'prepared' }),
+      entry({ id: 'L-004', scope: 'generic', skill: 'not in any skill yet', area: 'ui', title: 'Declined' }),
+      record({ id: 'R-003', target: 'L-004', kind: 'share', value: 'declined' }),
+      entry({ id: 'L-005', scope: 'generic', skill: 'not in any skill yet', area: 'ui', title: 'Submitted' }),
+      record({ id: 'R-004', target: 'L-005', kind: 'share', value: 'submitted' }),
+      entry({ id: 'L-006', scope: 'project', skill: 'not in any skill yet', area: 'ui', title: 'Project' }),
+      entry({ id: 'L-007', scope: 'generic', skill: 'covered (section 1)', area: 'ui', title: 'Covered' }),
+      entry({ id: 'L-008', scope: 'generic', skill: 'not in any skill yet', area: 'ui', title: 'Superseded' }),
+      withSupersedes(entry({ id: 'L-009', scope: 'project', skill: 'covered (section 1)', area: 'ui', title: 'Newer' }), 'L-008'),
+      entry({ id: 'L-010', scope: 'project', skill: 'not in any skill yet', area: 'ui', title: 'Made generic' }),
+      record({ id: 'R-005', target: 'L-010', kind: 'scope', value: 'generic' }),
+      entry({ id: 'L-011', scope: 'generic', skill: 'not in any skill yet', area: 'charts', title: 'Charts' }),
+    );
+    const p = project({ log, generic: GENERIC_FIXTURE });
+    const expected = [
+      'Project lessons open for sharing (5)',
+      'L-001 · ui · None · share: not asked',
+      'L-002 · ui · Later · share: later',
+      'L-003 · ui · Prepared · share: prepared',
+      'L-010 · ui · Made generic · share: not asked',
+      'L-011 · charts · Charts · share: not asked',
+      '',
+    ].join('\n');
+    const listed = run(p, ['pending', '--shareable']);
+    assert.equal(listed.status, 0, listed.stderr);
+    assert.equal(listed.stdout, expected);
+    const rows = json(run(p, ['pending', '--shareable', '--json']));
+    assert.deepEqual(rows.map((r) => r.id), ['L-001', 'L-002', 'L-003', 'L-010', 'L-011']);
+    assert.deepEqual(rows.map((r) => r.share), [null, 'later', 'prepared', null, null]);
+    assert.ok(rows.every((r) => Object.hasOwn(r, 'share')));
+    const byArea = (name) => json(run(p, ['pending', '--shareable', '--area', name, '--json'])).map((r) => r.id);
+    assert.deepEqual(byArea('ui'), ['L-001', 'L-002', 'L-003', 'L-010']);
+    assert.deepEqual(byArea('charts'), ['L-011']);
+    assert.deepEqual(byArea('reactive-ui'), ['L-001', 'L-002', 'L-003', 'L-010']);
+    const none = run(p, ['pending', '--shareable', '--area', 'quota']);
+    assert.equal(none.status, 0, none.stderr);
+    assert.equal(none.stdout, 'Project lessons open for sharing (0)\n');
+    const conflict = run(p, ['pending', '--shareable', '--generic-only']);
+    assert.equal(conflict.status, 2);
+    assert.equal(conflict.stdout, '');
+    assert.match(conflict.stderr, /shareable/);
+    assert.match(conflict.stderr, /generic-only/);
+  });
+
+  test('pending notes a rules change', () => {
+    const asset = fs.readFileSync(path.resolve(here, '../skills/o11-flow-setup/assets/AGENTS.md'), 'utf8')
+      .replace(/\r\n/g, '\n')
+      .replace(/<!--\s*o11-flow-kit rules:[^>]*-->\n/, '');
+    const withMarker = (marker) => {
+      const nl = asset.indexOf('\n');
+      return `${asset.slice(0, nl)}\n<!-- o11-flow-kit rules: ${marker} -->${asset.slice(nl)}`;
+    };
+    const note = /rules.*o11-flow-setup/;
+    const p = project({ log: HEADER });
+    const agents = path.join(p.root, 'AGENTS.md');
+    const write = (text) => fs.writeFileSync(agents, text);
+    const pending = () => run(p, ['pending', '--project-only']);
+
+    write(withMarker('2'));
+    const current = pending();
+    assert.equal(current.status, 0, current.stderr);
+    assert.doesNotMatch(current.stderr, note);
+
+    write(withMarker('1'));
+    const older = pending();
+    assert.equal(older.status, 0, older.stderr);
+    assert.match(older.stderr, note);
+    assert.equal(older.stdout, current.stdout);
+
+    write(withMarker('2, kept: rule 2'));
+    assert.doesNotMatch(pending().stderr, note);
+    write(withMarker('3'));
+    assert.doesNotMatch(pending().stderr, note);
+
+    write(asset);
+    const unmarked = pending();
+    assert.match(unmarked.stderr, note);
+    assert.equal(unmarked.stdout, current.stdout);
+
+    fs.rmSync(agents);
+    assert.doesNotMatch(pending().stderr, note);
+
+    write('# Project notes\n\nNothing from the kit.\n');
+    assert.doesNotMatch(pending().stderr, note);
+
+    write(withMarker('1'));
+    const logged = run(p, ['pending', '--project-only', '--log', p.logPath]);
+    assert.equal(logged.status, 0, logged.stderr);
+    assert.doesNotMatch(logged.stderr, note);
+    assert.equal(logged.stdout, current.stdout);
+
+    write(`\uFEFF${withMarker('2').replace(/\n/g, '\r\n')}`);
+    const crlf = pending();
+    assert.equal(crlf.status, 0, crlf.stderr);
+    assert.doesNotMatch(crlf.stderr, note);
   });
 });
 
@@ -1559,6 +1751,52 @@ describe('check', () => {
     assert.equal(r.status, 0);
     assert.match(lines(r)[0], /^8 entries, 0 errors, \d+ warnings$/);
     assert.equal(run(project({ log: OLD_LOG }), ['check', '--strict']).status, 1);
+  });
+
+  test('a hand-written record with a bare status has no effect, and check reports it', () => {
+    const log = logOf(
+      entry({ id: 'L-001', skill: 'partial' }),
+      record({ id: 'R-001', target: 'L-001', kind: 'skill', value: 'missing from the official skill' }),
+      entry({ id: 'L-002', skill: 'partial' }),
+      record({ id: 'R-002', target: 'L-002', kind: 'skill', value: 'missing from the official skill (outsystems-mcp-pitfalls, section 3)' }),
+    );
+    const p = project({ log });
+    const rows = json(run(p, ['pending', '--json', '--project-only']));
+    assert.deepEqual(rows.map((r) => r.id), ['L-001']);
+    assert.equal(rows[0].status, 'partial');
+    const checked = run(p, ['check']);
+    assert.equal(checked.status, 1);
+    assert.equal(checked.stdout.split('\n')[0], '2 entries, 1 errors, 0 warnings');
+    assert.match(checked.stdout, /R-001: error: the value "missing from the official skill" is unknown for skill/);
+    assert.doesNotMatch(checked.stdout, /R-002: error:/);
+  });
+
+  test('entries already written with a bare status are still not listed, and check warns once for each', () => {
+    const log = logOf(
+      entry({ id: 'L-001', skill: 'missing from the official skill' }),
+      entry({ id: 'L-002', skill: 'new in the skill' }),
+      entry({ id: 'L-003', skill: 'new in our skill (SKILL.md section 2)' }),
+      entry({ id: 'L-004', skill: 'new in our skill' }),
+    );
+    const p = project({ log });
+    assert.deepEqual(json(run(p, ['pending', '--json', '--project-only'])), []);
+    const checked = run(p, ['check']);
+    assert.equal(checked.status, 0);
+    assert.equal(checked.stdout.split('\n')[0], '4 entries, 0 errors, 3 warnings');
+    const warnings = checked.stdout.split('\n').filter((l) => /names no section/.test(l));
+    assert.deepEqual(warnings, [
+      'L-001: warning: Skill "missing from the official skill" names no section; if no skill states the lesson, it is "not in any skill yet".',
+      'L-002: warning: Skill "new in the skill" names no section; if no skill states the lesson, it is "not in any skill yet".',
+      'L-004: warning: Skill "new in our skill" names no section; if no skill states the lesson, it is "not in any skill yet".',
+    ]);
+    const old = run(project({ log: OLD_LOG }), ['check']);
+    assert.equal(old.status, 0);
+    const oldWarnings = old.stdout.split('\n').filter((l) => /names no section/.test(l));
+    assert.deepEqual(oldWarnings, [
+      'L-006: warning: Skill "missing from the official skill" names no section; if no skill states the lesson, it is "not in any skill yet".',
+    ]);
+    const listed = json(run(project({ log: OLD_LOG }), ['pending', '--json', '--project-only'])).map((r) => r.id);
+    assert.ok(!listed.includes('L-001') && !listed.includes('L-006'));
   });
 
   test('without a log it exits 2 and points to the set-up skill', () => {
