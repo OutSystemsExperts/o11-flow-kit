@@ -1,6 +1,6 @@
 # Closing the lessons loop: design
 
-Date: 2026-12-09. Status: waiting for approval.
+Date: 2026-12-09. Status: approved on 2026-12-11.
 
 ## Why
 
