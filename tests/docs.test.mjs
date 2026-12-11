@@ -189,3 +189,22 @@ describe('the Markdown files of the repository', () => {
     });
   }
 });
+
+describe('rule 2 of the asset', () => {
+  const SHORT = 'generic if another team could hit it with nothing of this project named (state the condition, such as the Service Studio version); project otherwise.';
+
+  test('rule 2 of the asset carries the points of the spec', () => {
+    const file = path.join(ROOT, 'skills', 'o11-flow-setup', 'assets', 'AGENTS.md');
+    const text = fs.readFileSync(file, 'utf8').replace(/\r\n/g, '\n');
+    const start = text.indexOf('**Read the lessons the skill has not absorbed.**');
+    assert.notEqual(start, -1, 'rule 2 keeps its bold opening');
+    const next = text.indexOf('\n3. ', start);
+    assert.notEqual(next, -1, 'rule 3 follows rule 2');
+    const rule = text.slice(start, next);
+    assert.equal(rule.includes('\n'), false, 'rule 2 is one paragraph');
+    assert.ok(rule.includes(SHORT), 'rule 2 holds the short criterion verbatim');
+    for (const name of ['pending --area', 'add', 'supersedes', 'mark', 'share', 'before reporting a task as done']) {
+      assert.ok(rule.includes(name), `rule 2 names ${name}`);
+    }
+  });
+});

@@ -109,13 +109,15 @@ Inside Claude Code, in the project:
 /o11-flow-setup
 ```
 
-You can also just say "set up the flow". The skill writes three files and never overwrites one you already have:
+You can also just say "set up the flow". The skill writes three files and does not overwrite one you already have (a rule that changed is replaced only if you agree; see [Updating and removing](#updating-and-removing)):
 
 | File | What it is |
 |---|---|
 | `AGENTS.md` | The seven rules. If you already have one, the rules are added at the end. |
 | `CLAUDE.md` | One line, `@AGENTS.md`, so Claude Code loads the same rules. If you already have one, the line is added at the top. |
 | `docs/outsystems/lessons-log.md` | Your own lessons log, from the template: the entry format at the top, no entries yet. |
+
+For Claude Code only, it can also add the reminder hook to `.claude/settings.json`. See [The reminder hook (Claude Code)](#the-reminder-hook-claude-code).
 
 Then it checks steps 1 to 5 and tells you the command for whatever is still missing.
 
@@ -159,22 +161,28 @@ Lessons live in three places:
 | `outsystems-mcp-pitfalls`: `references/generic-lessons.md` | Lessons that hold in any OutSystems 11 project built through the Service Studio MCP and are not in `SKILL.md` yet. | The kit's maintainers, from the shared lessons they accept. | Replaces it, so never edit it in a project. |
 | `docs/outsystems/lessons-log.md`, in your project | Your project's own log, append-only. | The agent, and you, whenever something costs a round. | Nothing: an update never touches it. |
 
-The agent runs four commands, from the project root:
+The agent runs these commands, from the project root:
 
 ```
 node .claude/skills/outsystems-mcp-pitfalls/scripts/lessons.mjs pending --area "ui,charts"
+node .claude/skills/outsystems-mcp-pitfalls/scripts/lessons.mjs pending --shareable
 node .claude/skills/outsystems-mcp-pitfalls/scripts/lessons.mjs show G-001 L-004
 node .claude/skills/outsystems-mcp-pitfalls/scripts/lessons.mjs add --file entries.json
+node .claude/skills/outsystems-mcp-pitfalls/scripts/lessons.mjs mark L-004 --share declined
 node .claude/skills/outsystems-mcp-pitfalls/scripts/lessons.mjs share L-004
 ```
 
-`pending` lists what to read before planning: every generic lesson, and the entries of your log that no skill covers yet. `show` prints whole entries. `add` checks new entries, gives them the next ids and appends them to your log. `share` prepares one lesson for the kit's maintainers. `lessons.mjs help` lists every option. With another host, use the folder it reads skills from (see [Hosts](#hosts)).
+`pending` lists what to read before planning: every generic lesson, and the entries of your log whose state is still pending (partial, not in any skill yet, or unclassified) and that were not superseded. An entry leaves `pending` when a later entry corrects it with `supersedes`, or when its status needs no reading (`covered (section)`, `missing from the official skill (section)` or `new in the skill (section)`, which `mark` can record). `pending --shareable` lists the project entries still open for sharing, for when you ask what could be shared. `show` prints whole entries. `add` checks new entries, gives them the next ids and appends them to your log. `mark` appends one review record: a skill status, a scope, or the answer to "share it?" (`declined`, `later`, `prepared` or `submitted`). `share` prepares one lesson for the kit's maintainers and, when an id was given, records `prepared` by itself. `lessons.mjs help` lists every option. With another host, use the folder it reads skills from (see [Hosts](#hosts)).
 
 ### Sharing a lesson
 
-When a new lesson would hold in any OutSystems 11 project and no skill covers it, the agent asks you first whether to share it, one lesson at a time, right after it writes the lesson to your log. A shared lesson becomes a public issue in the kit's repository, posted under your GitHub account and readable by anyone. On a yes, it writes a generalised version, without names of applications, modules, customers or people, and `share` prints the text and a link to a new issue in the kit's repository, prefilled with it. Read the text before you open the link: the link carries the text to GitHub. You submit the issue yourself: the agent does not open the link or submit it for you, and nothing is sent automatically. If the link shows a 404 page, open a new issue with the Lesson template and paste the text. Only the area, title, symptom, cause and resolution are shared, and the script refuses text that holds URLs, host names (three or more parts, or followed by a path), e-mail or IPv4 addresses, @-mentions, absolute or home paths, GUIDs, common token formats or long hexadecimal strings. It cannot see names, two-part domain names, relative paths, IPv6 addresses or short secrets such as passwords: the agent leaves those out itself. The maintainers fold the lessons they accept into `references/generic-lessons.md`, and every project gets them with the next update.
+When a new lesson is generic and no skill covers it fully, the agent asks you first whether to share it, one lesson at a time, right after it writes the lesson to your log. A shared lesson becomes a public issue in the kit's repository, posted under your GitHub account and readable by anyone. On a yes, it writes a generalised version, without names of applications, modules, customers or people. Sharing that version is `share <L-id> --file`: the file states `"scope": "generic"`, and the entry's own scope is not asked, so an entry written with this project's names can stay `project`. `share` prints the text and a link to a new issue in the kit's repository, prefilled with it. Read the text before you open the link: the link carries the text to GitHub. You submit the issue yourself: the agent does not open the link or submit it for you, and nothing is sent automatically. When the text was printed for an id, `share` records `prepared` by itself. When you answer, the agent records `submitted`, `declined` or `later` with `mark`. If the link shows a 404 page, open a new issue with the Lesson template and paste the text. Only the area, title, symptom, cause and resolution are shared, and the script refuses text that holds URLs, host names (three or more parts, or followed by a path), e-mail or IPv4 addresses, @-mentions, absolute or home paths, GUIDs, common token formats or long hexadecimal strings. It cannot see names, two-part domain names, relative paths, IPv6 addresses or short secrets such as passwords: the agent leaves those out itself. The maintainers fold the lessons they accept into `references/generic-lessons.md`, and every project gets them with the next update.
 
 For the maintainers: an accepted lesson gets the next free `G` id, and an id is never renumbered or used again, because project logs may cite it. When a lesson is folded into `SKILL.md`, its entry leaves `generic-lessons.md` and its id is retired.
+
+## The reminder hook (Claude Code)
+
+For Claude Code only, the setup skill can add three entries under `hooks` in the project's `.claude/settings.json`, which the team shares through git. Other hosts do not read that file, and have rule 2 alone. After a Service Studio MCP call fails, the hook reminds the agent that made the call. At the stop, if calls failed since the log last changed, it blocks the stop once with the reminder and the number of failures. Before a compaction it arms the reminders again and prints nothing. It never writes the log and never runs `add` or `share`. Turn it off with `O11_LESSONS_HOOK=off`, or delete the three entries.
 
 ## What is in this repository
 
@@ -182,8 +190,8 @@ For the maintainers: an accepted lesson gets the next free `G` id, and an id is 
 |---|---|
 | `skills/outsystems-mcp-pitfalls/` | The skill: `SKILL.md` and `references/`. What already went wrong, with the reason for each item. |
 | `skills/outsystems-mcp-pitfalls/references/generic-lessons.md` | The generic lessons that are not in `SKILL.md` yet. |
-| `skills/outsystems-mcp-pitfalls/scripts/` | `lessons.mjs`, the lessons script: Node.js 18 or later, no dependencies. |
-| `skills/o11-flow-setup/` | The setup skill. Its `assets/` folder holds `AGENTS.md`, `CLAUDE.md` and `lessons-log.template.md`. |
+| `skills/outsystems-mcp-pitfalls/scripts/` | Two files, `lessons.mjs` and `lessons-hook.mjs`: Node.js 18 or later, no dependencies. |
+| `skills/o11-flow-setup/` | The setup skill. Its `assets/` folder holds four files: `AGENTS.md`, `CLAUDE.md`, `lessons-log.template.md` and `claude-settings-hooks.json`. |
 | `tests/` | The tests of the lessons script and of the commands the Markdown files show. Not installed. |
 | `.github/` | The issue template for a shared lesson and the CI workflow. Not installed. |
 | `tools/` | For the maintainers: the copy of the kit for each of its two GitHub origins, and the check that runs before a push. Not installed. |
@@ -249,9 +257,9 @@ npx skills update
 npx skills remove outsystems-mcp-pitfalls o11-flow-setup
 ```
 
-An update replaces the skills, the lessons script and the generic lessons; it never touches your project's lessons log. Run `/o11-flow-setup` again after an update: it shows whether rule 2 of your `AGENTS.md` has a newer text, and replaces that rule only if you agree.
+An update replaces the skills, the lessons script and the generic lessons; it never touches your project's lessons log. `pending` prints one note when your `AGENTS.md` holds the kit's rules with an older rules marker than the script expects, or none, and the note names the setup skill. Run `/o11-flow-setup` again: it reads the marker (`<!-- o11-flow-kit rules: 2 -->`) and replaces a rule that changed only if you agree.
 
-Removing the skills leaves `AGENTS.md`, `CLAUDE.md` and your lessons log in place.
+Removing the skills leaves `AGENTS.md`, `CLAUDE.md` and your lessons log in place. The three hook entries stay in `.claude/settings.json` until you delete them, and do nothing without the kit.
 
 ## The skill is a snapshot
 
