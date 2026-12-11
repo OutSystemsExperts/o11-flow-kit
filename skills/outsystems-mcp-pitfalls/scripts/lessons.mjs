@@ -1345,11 +1345,23 @@ function sharedLesson(opts, args) {
   return { lesson, entry, log, rawArea: known ? null : entry.area };
 }
 
-/** A failure of the locked append that still leaves the prepared text printed, or null for any other error. */
+/**
+ * A failure of the locked append that still leaves the prepared text printed, or null for any other error.
+ * `offer` is false when the entry was superseded under the lock, because mark would refuse that id too.
+ */
 function shareRecordProblem(error) {
+  // A filesystem error carries a string code and a syscall. A CliError's code is a number; a TypeError has neither.
+  if (typeof error?.code === 'string' && typeof error.syscall === 'string' && error.syscall) {
+    const where = error.path ? ` ${error.path}` : '';
+    const detail = error.message ? ` (${error.message})` : '';
+    return { reason: `Cannot ${error.syscall}${where}: ${error.code}${detail}.`, offer: true };
+  }
   if (!(error instanceof CliError)) return null;
   const message = error.message.replace(/\s+/g, ' ').trim();
-  if (/holds the lock/i.test(message) || /Could not write/.test(message) || /is superseded by/.test(message)) return message;
+  if (/holds the lock/i.test(message) || /Could not write/.test(message) || /The log is not valid UTF-8/.test(message)) {
+    return { reason: message, offer: true };
+  }
+  if (/is superseded by/.test(message)) return { reason: message, offer: false };
   return null;
 }
 
@@ -1412,9 +1424,11 @@ function cmdShare({ opts, args }) {
       })(parsed);
     });
   } catch (e) {
-    const reason = shareRecordProblem(e);
-    if (!reason) throw e;
-    err(`note: could not record that ${id} was prepared (${reason}); record it with: ${scriptCommand(`mark ${id} --share prepared`, opts)}`);
+    const problem = shareRecordProblem(e);
+    if (!problem) throw e;
+    const recovery = problem.offer ? `; record it with: ${scriptCommand(`mark ${id} --share prepared`, opts)}` : '';
+    err(`note: could not record that ${id} was prepared (${problem.reason})${recovery}`);
+    if (!problem.offer) return 0;
   }
   err(`hint: when the user answers, record submitted, declined or later with: ${scriptCommand(`mark ${id} --share submitted`, opts)}`);
   return 0;

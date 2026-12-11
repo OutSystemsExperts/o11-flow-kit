@@ -2098,8 +2098,92 @@ describe('share', () => {
     assert.match(r.stdout, /^Lesson: charts · A series needs a name\n/);
     assert.match(r.stdout, /https:\/\/github.com\//);
     assert.match(r.stderr, /could not record/i);
+    assert.match(r.stderr, /mark L-007 --share prepared/);
     assert.equal(read(p.logPath), before);
     assert.equal(read(p.lock), 'someone else');
+  });
+
+  test('a log that is not valid UTF-8 and still holds the old template example leaves the text printed', () => {
+    const real = entry({ id: 'L-002', scope: 'generic' });
+    const before = Buffer.concat([Buffer.from(`${LEGACY_TEMPLATE}\n${real}\n`), Buffer.from([0xe9])]);
+    const p = project({ log: before });
+    const r = run(p, ['share', 'L-002']);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^Lesson: ui · Title of L-002\n/);
+    assert.match(r.stderr, /could not record/i);
+    assert.match(r.stderr, /not valid UTF-8/i);
+    assert.ok(fs.readFileSync(p.logPath).equals(before));
+  });
+
+  test('a directory without write permission leaves the text printed and the log unchanged', (t) => {
+    const p = proj();
+    const before = fs.readFileSync(p.logPath);
+    const dir = path.dirname(p.logPath);
+    const mode = fs.statSync(dir).mode & 0o777;
+    fs.chmodSync(dir, 0o555);
+    try {
+      try {
+        fs.accessSync(dir, fs.constants.W_OK);
+        t.skip('this account can write to a directory without write permission');
+        return;
+      } catch { /* the directory is not writable for us, as the test needs */ }
+      const r = run(p, ['share', 'L-007']);
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(r.stdout, /^Lesson: charts · A series needs a name\n/);
+      assert.match(r.stdout, /## Symptom\n\nTwo series drew one line/);
+      assert.match(r.stderr, /could not record/i);
+      assert.ok(fs.readFileSync(p.logPath).equals(before));
+    } finally {
+      fs.chmodSync(dir, mode);
+    }
+  });
+
+  test('an entry superseded under the lock is not offered mark --share', async () => {
+    const p = proj();
+    const before = read(p.logPath);
+    fs.writeFileSync(p.lock, 'someone else');
+    const fresh = new Date();
+    fs.utimesSync(p.lock, fresh, fresh);
+    // child() only reports the exit, and this run has to be watched while it waits on the lock.
+    const c = spawn(process.execPath, [SCRIPT, 'share', 'L-007'], {
+      cwd: p.root,
+      env: { ...process.env, O11_LESSONS_LOCK_WAIT_MS: '60000' },
+    });
+    let stdout = '';
+    let stderr = '';
+    c.stdout.on('data', (d) => { stdout += d; });
+    c.stderr.on('data', (d) => { stderr += d; });
+    const closed = new Promise((resolve, reject) => {
+      c.on('error', reject);
+      c.on('close', (status) => resolve(status));
+    });
+    c.stdin.end();
+    try {
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && !(stdout.startsWith('Lesson:') && fs.existsSync(p.lock) && c.exitCode === null)) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
+      assert.equal(c.exitCode, null, `share left the wait before the log changed: ${stderr}`);
+      assert.match(stdout, /^Lesson: charts · A series needs a name\n/);
+      assert.equal(fs.existsSync(p.lock), true);
+
+      const newer = withSupersedes(entry({ id: 'L-010', scope: 'generic' }), 'L-007');
+      const added = `\n${newer}\n`;
+      fs.appendFileSync(p.logPath, added);
+      fs.rmSync(p.lock);
+
+      const status = await closed;
+      assert.equal(status, 0, stderr);
+      assert.match(stdout, /^Lesson: charts · A series needs a name\n/);
+      assert.match(stderr, /could not record/i);
+      assert.match(stderr, /L-010/);
+      assert.doesNotMatch(stderr, /mark L-007 --share/);
+      assert.equal(read(p.logPath), before + added);
+      assert.doesNotMatch(read(p.logPath), /share · prepared/);
+    } finally {
+      if (c.exitCode === null) c.kill();
+      await closed.catch(() => {});
+    }
   });
 
   test('a share state inherited as prepared appends nothing', () => {
